@@ -12,112 +12,66 @@ from typing import Any, Literal, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator
 
 import jasp
 
-from ._common import (
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
-    complete_series,
-    extract_qml_types,
-    prepare_time_series_step,
-    unwrap_component_scalar,
-    unwrap_jasp_float,
-    unwrap_qml,
-)
+from ._common import complete_series, prepare_time_series_step
 
 
 # ── Options Model (1:1 parity with SpectralTimeSeries.qml) ───────────────────
 
 
-class SpectralTimeSeriesOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+class SpectralTimeSeriesOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = ""
+    time: jasp.QmlVar = ""
 
-    dependent: str = ""
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    time: str = ""
-    time_types: list[str] = Field(default_factory=list, alias="time.types")
-
-    na_action: Literal["listwise", "longest"] = Field(default="listwise", alias="naAction")
-    kernel: bool = False
-    kernel_method: Literal["daniell", "modified.daniell"] = Field(
-        default="daniell", alias="kernelMethod"
-    )
+    na_action: Literal["listwise", "longest"] = "listwise"
+    kernel: jasp.QmlBool = False
+    kernel_method: Literal["daniell", "modified.daniell"] = "daniell"
     kernel_term: list[dict[str, Any]] = Field(
-        default_factory=lambda: [{"kernelDimension": 1}], alias="kernelTerm"
+        default_factory=lambda: [{"kernelDimension": 1}]
     )
     # Child control name inside ComponentsList rowComponent (for strict QML audit)
-    kernel_dimension: int = Field(default=1, ge=1, alias="kernelDimension")
-    taper: float = Field(default=0.0, ge=0.0, le=0.5)
+    kernel_dimension: jasp.QmlInt = Field(default=1, ge=1)
+    taper: jasp.QmlFloat = Field(default=0.0, ge=0.0, le=0.5)
 
     # Filtering
-    filter: bool = False
-    filter_by: Literal["row", "time", "date"] = Field(default="row", alias="filterBy")
-    row_start: Any = Field(default=1, alias="rowStart")
-    row_end: Any = Field(default=100, alias="rowEnd")
-    time_start: Any = Field(default=1.0, alias="timeStart")
-    time_end: Any = Field(default=100.0, alias="timeEnd")
-    date_start: str = Field(default="", alias="dateStart")
-    date_end: str = Field(default="", alias="dateEnd")
+    filter: jasp.QmlBool = False
+    filter_by: Literal["row", "time", "date"] = "row"
+    row_start: Any = 1
+    row_end: Any = 100
+    time_start: Any = 1.0
+    time_end: Any = 100.0
+    date_start: jasp.QmlStr = ""
+    date_end: jasp.QmlStr = ""
 
     # Noise reference lines
-    white_noise: bool = Field(default=False, alias="whiteNoise")
-    pink_noise: bool = Field(default=False, alias="pinkNoise")
-    brown_noise: bool = Field(default=False, alias="brownNoise")
+    white_noise: jasp.QmlBool = False
+    pink_noise: jasp.QmlBool = False
+    brown_noise: jasp.QmlBool = False
 
     # Preprocessing
-    detrend: bool = False
-    demean: bool = False
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (("dependent", "dependent.types"), ("time", "time.types")):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        return out
-
-    @field_validator("dependent_types", "time_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator("dependent", "time", "date_start", "date_end", mode="before")
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
+    detrend: jasp.QmlBool = False
+    demean: jasp.QmlBool = False
 
     @field_validator("taper", mode="before")
     @classmethod
     def _v_taper(cls, v: Any) -> float:
-        return max(0.0, min(0.5, coerce_float(v, default=0.0)))
-
-    @field_validator("kernel_dimension", mode="before")
-    @classmethod
-    def _v_kdim(cls, v: Any) -> int:
-        return max(1, coerce_int(v, default=1))
+        return max(0.0, min(0.5, jasp.qml.coerce_float(v, default=0.0)))
 
     @field_validator("kernel_term", mode="before")
     @classmethod
     def _v_kterm(cls, v: Any) -> list[dict[str, Any]]:
-        u = unwrap_qml(v)
-        if not isinstance(u, list) or len(u) == 0:
+        if not isinstance(v, list) or len(v) == 0:
             return [{"kernelDimension": 1}]
         out: list[dict[str, Any]] = []
-        for item in u:
+        for item in v:
             if isinstance(item, dict):
-                dim = max(1, coerce_int(item.get("kernelDimension", 1), default=1))
+                dim = max(1, jasp.qml.coerce_int(item.get("kernelDimension", 1), default=1))
                 out.append({"kernelDimension": dim})
             else:
-                dim = max(1, coerce_int(unwrap_component_scalar(item), default=1))
+                dim = max(1, jasp.qml.coerce_int(jasp.qml.unwrap_component_scalar(item), default=1))
                 out.append({"kernelDimension": dim})
         return out or [{"kernelDimension": 1}]
 

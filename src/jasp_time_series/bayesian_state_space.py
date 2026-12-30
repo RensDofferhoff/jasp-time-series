@@ -17,243 +17,127 @@ from typing import Any, Literal, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator
 
 import jasp
 import jasp_graphs as jg
 import jaspbayes_rs as jb
 from jasp_stats import r_quantile
 
-from ._common import (
-    coerce_bool,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
-    column_meta_to_dict,
-    epoch_to_display_utc,
-    epoch_to_iso_utc,
-    extract_qml_types,
-    normalize_ci_level,
-    prepare_time_series_step,
-    series_to_numeric_float,
-    time_axis_encoding,
-    unwrap_component_scalar,
-    unwrap_jasp_float,
-    unwrap_qml,
-)
+from ._common import prepare_time_series_step, time_axis_encoding
 
 
 # ── Options Model (1:1 parity with bayesianStateSpace.qml) ───────────────────
 
 
-class SeasonalitySpec(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    name: str = ""
-    number: int = Field(default=2, ge=2)
-    duration: int = Field(default=1, ge=1)
-    inverse_gamma_prior_sd: float | None = Field(default=0.01, alias="inverseGammaPriorSd")
-    inverse_gamma_prior_n: float = Field(default=0.01, alias="inverseGammaPriorN")
-    normal_prior_mean: float = Field(default=0.0, alias="normalPriorMean")
-    normal_prior_sd: float | None = Field(default=0.01, alias="normalPriorSd")
-
-    @field_validator("name", mode="before")
-    @classmethod
-    def _v_name(cls, v: Any) -> str:
-        return coerce_single_str(v)
+class SeasonalitySpec(jasp.OptionsModel):
+    name: jasp.QmlStr = ""
+    number: jasp.QmlInt = Field(default=2, ge=2)
+    duration: jasp.QmlInt = Field(default=1, ge=1)
+    inverse_gamma_prior_sd: jasp.QmlOptFloat = 0.01
+    inverse_gamma_prior_n: jasp.QmlFloat = 0.01
+    normal_prior_mean: jasp.QmlFloat = 0.0
+    normal_prior_sd: jasp.QmlOptFloat = 0.01
 
     @field_validator("number", mode="before")
     @classmethod
     def _v_num(cls, v: Any) -> int:
-        return max(2, coerce_int(v, default=2))
+        return max(2, jasp.qml.coerce_int(v, default=2))
 
     @field_validator("duration", mode="before")
     @classmethod
     def _v_dur(cls, v: Any) -> int:
-        return max(1, coerce_int(v, default=1))
+        return max(1, jasp.qml.coerce_int(v, default=1))
 
-    @field_validator("inverse_gamma_prior_sd", "normal_prior_sd", mode="before")
+    @field_validator("inverse_gamma_prior_sd", "normal_prior_sd", mode="after")
     @classmethod
-    def _v_opt_sd(cls, v: Any) -> float | None:
-        u = unwrap_component_scalar(v)
-        if u is None or u == "":
-            return None
-        try:
-            f = float(u)
-            return f if (math.isfinite(f) and f > 0.0) else None
-        except (TypeError, ValueError):
-            return None
+    def _v_opt_sd(cls, v: float | None) -> float | None:
+        return v if (v is not None and math.isfinite(v) and v > 0.0) else None
 
-    @field_validator("inverse_gamma_prior_n", mode="before")
+    @field_validator("inverse_gamma_prior_n", mode="after")
     @classmethod
-    def _v_n(cls, v: Any) -> float:
-        f = coerce_float(v, default=0.01)
-        return f if (math.isfinite(f) and f > 0.0) else 0.01
-
-    @field_validator("normal_prior_mean", mode="before")
-    @classmethod
-    def _v_mu(cls, v: Any) -> float:
-        return coerce_float(v, default=0.0)
+    def _v_n(cls, v: float) -> float:
+        return v if (math.isfinite(v) and v > 0.0) else 0.01
 
 
-class BayesianStateSpaceOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = ""
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    covariates: list[str] = Field(default_factory=list)
-    covariates_types: list[str] = Field(default_factory=list, alias="covariates.types")
-    fixed_factors: list[str] = Field(default_factory=list, alias="fixedFactors")
-    fixed_factors_types: list[str] = Field(default_factory=list, alias="fixedFactors.types")
-    time: str = ""
-    time_types: list[str] = Field(default_factory=list, alias="time.types")
-    model_terms: list[dict[str, Any]] = Field(default_factory=list, alias="modelTerms")
+class BayesianStateSpaceOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = ""
+    covariates: jasp.QmlVars = Field(default_factory=list)
+    fixed_factors: jasp.QmlVars = Field(default_factory=list)
+    time: jasp.QmlVar = ""
+    model_terms: list[dict[str, Any]] = Field(default_factory=list)
 
     # Output
-    posterior_summary_table: bool = Field(default=False, alias="posteriorSummaryTable")
-    posterior_summary_conditional_estimates: bool = Field(
-        default=False, alias="posteriorSummaryConditionalEstimates"
-    )
-    posterior_summary_ci_level: float = Field(
-        default=0.95, gt=0.0, lt=1.0, alias="posteriorSummaryCiLevel"
-    )
-    expected_predictors: float = Field(default=1.0, alias="expectedPredictors")
+    posterior_summary_table: jasp.QmlBool = False
+    posterior_summary_conditional_estimates: jasp.QmlBool = False
+    posterior_summary_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    expected_predictors: jasp.QmlFloat = 1.0
 
     # Model Components
-    autoregressive_component: bool = Field(default=False, alias="autoregressiveComponent")
-    autoregressive_lag_selection_method: Literal["manual", "auto"] = Field(
-        default="manual", alias="autoregressiveLagSelectionMethod"
-    )
-    autoregressive_lags: int = Field(default=1, ge=1, alias="autoregressiveLags")
-    autoregressive_max_lags: int = Field(default=1, ge=1, alias="autoregressiveMaxLags")
-    local_level_component: bool = Field(default=True, alias="localLevelComponent")
-    local_linear_trend_component: bool = Field(default=False, alias="localLinearTrendComponent")
-    semi_local_linear_trend_component: bool = Field(
-        default=False, alias="semiLocalLinearTrendComponent"
-    )
-    dynamic_regression_component: bool = Field(default=False, alias="dynamicRegressionComponent")
+    autoregressive_component: jasp.QmlBool = False
+    autoregressive_lag_selection_method: Literal["manual", "auto"] = "manual"
+    autoregressive_lags: jasp.QmlInt = Field(default=1, ge=1)
+    autoregressive_max_lags: jasp.QmlInt = Field(default=1, ge=1)
+    local_level_component: jasp.QmlBool = True
+    local_linear_trend_component: jasp.QmlBool = False
+    semi_local_linear_trend_component: jasp.QmlBool = False
+    dynamic_regression_component: jasp.QmlBool = False
     seasonalities: list[SeasonalitySpec] = Field(default_factory=list)
 
     # Child control names inside `seasonalities` ComponentsList rowComponent (for strict QML check)
-    seas_name: str = Field(default="", alias="name")
-    seas_number: int = Field(default=2, alias="number")
-    seas_duration: float = Field(default=1.0, alias="duration")
-    seas_ig_sd: float = Field(default=0.01, alias="inverseGammaPriorSd")
-    seas_ig_n: float = Field(default=0.01, alias="inverseGammaPriorN")
-    seas_norm_mean: float = Field(default=0.0, alias="normalPriorMean")
-    seas_norm_sd: float = Field(default=0.01, alias="normalPriorSd")
+    seas_name: jasp.QmlStr = Field(default="", alias="name")
+    seas_number: jasp.QmlInt = Field(default=2, alias="number")
+    seas_duration: jasp.QmlFloat = Field(default=1.0, alias="duration")
+    seas_ig_sd: jasp.QmlFloat = Field(default=0.01, alias="inverseGammaPriorSd")
+    seas_ig_n: jasp.QmlFloat = Field(default=0.01, alias="inverseGammaPriorN")
+    seas_norm_mean: jasp.QmlFloat = Field(default=0.0, alias="normalPriorMean")
+    seas_norm_sd: jasp.QmlFloat = Field(default=0.01, alias="normalPriorSd")
 
     # Plots
-    aggregated_state_and_error_plots_ci_level: float = Field(
-        default=0.95, gt=0.0, lt=1.0, alias="aggregatedStateAndErrorPlotsCiLevel"
-    )
-    aggregated_states_plot: bool = Field(default=False, alias="aggregatedStatesPlot")
-    aggregated_states_plot_observations_shown: bool = Field(
-        default=False, alias="aggregatedStatesPlotObservationsShown"
-    )
-    component_states_plot: bool = Field(default=False, alias="componentStatesPlot")
-    residual_plot: bool = Field(default=False, alias="residualPlot")
-    forecast_error_plot: bool = Field(default=False, alias="forecastErrorPlot")
-    prediction_horizon: int = Field(default=0, ge=0, alias="predictionHorizon")
+    aggregated_state_and_error_plots_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    aggregated_states_plot: jasp.QmlBool = False
+    aggregated_states_plot_observations_shown: jasp.QmlBool = False
+    component_states_plot: jasp.QmlBool = False
+    residual_plot: jasp.QmlBool = False
+    forecast_error_plot: jasp.QmlBool = False
+    prediction_horizon: jasp.QmlInt = Field(default=0, ge=0)
 
     # Control charts
-    control_chart_plot: bool = Field(default=False, alias="controlChartPlot")
-    control_chart_period_end: Any = Field(default=100, alias="controlChartPeriodEnd")
-    control_chart_sigma_threshold: float = Field(default=2.0, alias="controlChartSigmaThreshold")
-    control_chart_probabilistic_plot: bool = Field(
-        default=False, alias="controlChartProbabilisticPlot"
-    )
+    control_chart_plot: jasp.QmlBool = False
+    control_chart_period_end: Any = 100
+    control_chart_sigma_threshold: jasp.QmlFloat = 2.0
+    control_chart_probabilistic_plot: jasp.QmlBool = False
 
     # Advanced / MCMC
-    mcmc_draws: Any = Field(default=2000, alias="mcmcDraws")
-    mcmc_timeout_seconds: float = Field(default=120.0, alias="mcmcTimeoutSeconds")
-    burnin_method: Literal["auto", "manual"] = Field(default="auto", alias="burninMethod")
-    burnin_automatic_proportion: Any = Field(default=0.1, alias="burninAutomaticProportion")
-    burnin_manual_draws: Any = Field(default=0, alias="burninManualDraws")
-    seed: int = Field(default=1)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (
-            ("dependent", "dependent.types"),
-            ("covariates", "covariates.types"),
-            ("fixedFactors", "fixedFactors.types"),
-            ("time", "time.types"),
-        ):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        return out
-
-    @field_validator(
-        "dependent_types",
-        "covariates",
-        "covariates_types",
-        "fixed_factors",
-        "fixed_factors_types",
-        "time_types",
-        mode="before",
-    )
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator("dependent", "time", "seas_name", mode="before")
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("autoregressive_lags", "autoregressive_max_lags", mode="before")
-    @classmethod
-    def _v_pos_int(cls, v: Any) -> int:
-        return max(1, coerce_int(v, default=1))
-
-    @field_validator("prediction_horizon", "seed", mode="before")
-    @classmethod
-    def _v_nonneg_int(cls, v: Any) -> int:
-        return max(0, coerce_int(v, default=0))
-
-    @field_validator("expected_predictors", "control_chart_sigma_threshold", "mcmc_timeout_seconds", mode="before")
-    @classmethod
-    def _v_flt(cls, v: Any) -> float:
-        return coerce_float(v, default=1.0)
-
-    @field_validator("posterior_summary_ci_level", "aggregated_state_and_error_plots_ci_level", mode="before")
-    @classmethod
-    def _v_ci(cls, v: Any) -> float:
-        return normalize_ci_level(v, default=0.95)
+    mcmc_draws: Any = 2000
+    mcmc_timeout_seconds: jasp.QmlFloat = 120.0
+    burnin_method: Literal["auto", "manual"] = "auto"
+    burnin_automatic_proportion: Any = 0.1
+    burnin_manual_draws: Any = 0
+    seed: jasp.QmlInt = Field(default=1, ge=0)
 
     @field_validator("seasonalities", mode="before")
     @classmethod
     def _v_seas(cls, v: Any) -> list[dict[str, Any]]:
-        u = unwrap_qml(v)
-        if not isinstance(u, list):
+        if not isinstance(v, list):
             return []
-        return [item for item in u if isinstance(item, dict)]
+        return [item for item in v if isinstance(item, dict)]
 
     @field_validator("model_terms", mode="before")
     @classmethod
     def _v_terms(cls, v: Any) -> list[dict[str, Any]]:
-        u = unwrap_qml(v)
-        if not isinstance(u, list):
+        if not isinstance(v, list):
             return []
         out: list[dict[str, Any]] = []
-        for el in u:
-            item = unwrap_qml(el)
+        for item in v:
             if isinstance(item, dict):
-                comps = coerce_str_list(item.get("components"))
+                comps = jasp.qml.coerce_str_list(item.get("components"))
                 if comps:
-                    out.append({"components": comps, "isNuisance": coerce_bool(item.get("isNuisance"), False)})
+                    out.append({"components": comps, "isNuisance": jasp.qml.coerce_bool(item.get("isNuisance"), False)})
             elif isinstance(item, str) and item:
                 out.append({"components": [item], "isNuisance": False})
             elif isinstance(item, list):
-                comps = coerce_str_list(item)
+                comps = jasp.qml.coerce_str_list(item)
                 if comps:
                     out.append({"components": comps, "isNuisance": False})
         return out
@@ -293,7 +177,7 @@ def _build_bsts_design_matrix(
     nonnum_covs: list[str] = []
     for cv in covariates:
         raw_s = df.get_column(cv)
-        num_s = series_to_numeric_float(raw_s, metas.get(cv))
+        num_s = jasp.series_to_numeric_float(raw_s, metas.get(cv))
         raw_null = raw_s.is_null().to_numpy()
         num_vals = num_s.to_numpy().astype(np.float64)
         num_bad = ~np.isfinite(num_vals)
@@ -482,7 +366,7 @@ def _resolve_burn(fit: dict[str, Any], opts: BayesianStateSpaceOptions) -> tuple
         return None, "No completed MCMC draws are available for burn-in selection."
 
     if opts.burnin_method == "auto":
-        prop_raw = unwrap_component_scalar(opts.burnin_automatic_proportion)
+        prop_raw = jasp.qml.unwrap_component_scalar(opts.burnin_automatic_proportion)
         try:
             prop = float(prop_raw)
         except (TypeError, ValueError):
@@ -500,7 +384,7 @@ def _resolve_burn(fit: dict[str, Any], opts: BayesianStateSpaceOptions) -> tuple
             )
         burn = int(jb.bsts_suggest_burn(ll, prop))
     else:
-        raw_b = unwrap_component_scalar(opts.burnin_manual_draws)
+        raw_b = jasp.qml.unwrap_component_scalar(opts.burnin_manual_draws)
         try:
             bf = float(raw_b)
         except (TypeError, ValueError):
@@ -682,7 +566,7 @@ def _build_ribbon_line_chart(
 ) -> alt.Chart:
     rows: list[dict[str, Any]] = []
     for idx, (tv, mv, lv, hv) in enumerate(zip(t_list, mean_arr.tolist(), lo_arr.tolist(), hi_arr.tolist())):
-        t_val: Any = epoch_to_iso_utc(tv) if is_date else float(tv)
+        t_val: Any = jasp.epoch_to_iso_utc(tv) if is_date else float(tv)
         rows.append(
             {
                 "step": idx,
@@ -750,7 +634,7 @@ def _build_ribbon_line_chart(
         pt_rows = [
             {
                 "_row_id": int(rid),
-                "t": epoch_to_iso_utc(tv) if is_date else float(tv),
+                "t": jasp.epoch_to_iso_utc(tv) if is_date else float(tv),
                 "y": float(yv),
             }
             for tv, yv, rid in zip(t_list, obs_y, base_rids)
@@ -905,7 +789,7 @@ def _build_probability_control_chart(
     rows = [
         {
             "step": idx,
-            "t": epoch_to_iso_utc(tv) if is_date else float(tv),
+            "t": jasp.epoch_to_iso_utc(tv) if is_date else float(tv),
             "prob": float(pv),
         }
         for idx, (tv, pv) in enumerate(zip(t_list, probs.tolist()))
@@ -953,7 +837,7 @@ def bayesian_state_space(data: jasp.Dataset, opts: BayesianStateSpaceOptions) ->
         return report
 
     # Validate MCMC draws
-    raw_draws = unwrap_component_scalar(opts.mcmc_draws)
+    raw_draws = jasp.qml.unwrap_component_scalar(opts.mcmc_draws)
     try:
         draws_f = float(raw_draws)
     except (TypeError, ValueError):
@@ -977,7 +861,7 @@ def bayesian_state_space(data: jasp.Dataset, opts: BayesianStateSpaceOptions) ->
     metas = {c: data.column_meta(c) for c in proj_cols}
     time_meta_obj = metas.get(opts.time) if opts.time else None
     time_meta_dict = (
-        column_meta_to_dict(time_meta_obj)
+        jasp.column_meta_to_dict(time_meta_obj)
         if (time_meta_obj is not None and time_meta_obj.data_type in ("date", "datetime"))
         else None
     )
@@ -1492,7 +1376,7 @@ def bayesian_state_space(data: jasp.Dataset, opts: BayesianStateSpaceOptions) ->
     # Control Charts
     if opts.control_chart_plot or opts.control_chart_probabilistic_plot:
         ctrl_rep = jasp.Report()
-        raw_period = unwrap_component_scalar(opts.control_chart_period_end)
+        raw_period = jasp.qml.unwrap_component_scalar(opts.control_chart_period_end)
         try:
             pf = float(raw_period)
         except (TypeError, ValueError):
@@ -1534,7 +1418,7 @@ def bayesian_state_space(data: jasp.Dataset, opts: BayesianStateSpaceOptions) ->
                 exceed_idx = np.flatnonzero(lo_95 > ul_state)
                 if len(exceed_idx) > 0:
                     t_first = t_list[int(exceed_idx[0])]
-                    t_str = epoch_to_display_utc(t_first) if is_date else f"{t_first:g}"
+                    t_str = jasp.epoch_to_display_utc(t_first) if is_date else f"{t_first:g}"
                     note_txt = (
                         f"The lower bound of the 95% state credible interval first exceeds the upper "
                         f"control limit ({L:g}\u03c3) at Time = {t_str}."

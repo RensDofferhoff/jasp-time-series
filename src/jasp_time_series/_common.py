@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import math
 import re
 from typing import Any, Literal, Sequence
@@ -17,223 +16,7 @@ import jasp_graphs as jg
 from jasp_stats import bw_nrd0
 
 
-# ── QML Wire Unwrapping & Coercion ───────────────────────────────────────────
-
-
-def unwrap_jasp_float(val: Any) -> Any:
-    """Recursively unwrap JASP wire float sentinels `{"$jaspFloat": "Inf" | "-Inf" | "NaN"}`."""
-    if isinstance(val, dict):
-        if "$jaspFloat" in val and len(val) == 1:
-            tag = str(val["$jaspFloat"]).strip().lower()
-            if tag in ("inf", "+inf", "infinity", "+infinity"):
-                return math.inf
-            if tag in ("-inf", "-infinity"):
-                return -math.inf
-            if tag in ("nan", "na"):
-                return math.nan
-            try:
-                return float(val["$jaspFloat"])
-            except (TypeError, ValueError):
-                return math.nan
-        return {k: unwrap_jasp_float(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [unwrap_jasp_float(x) for x in val]
-    return val
-
-
-def unwrap_qml(val: Any) -> Any:
-    """Unwrap `{value, types}` / `{value, optionKey}` / `{"$jaspFloat": ...}` envelopes."""
-    v = unwrap_jasp_float(val)
-    if isinstance(v, dict) and "value" in v and ("types" in v or "optionKey" in v):
-        return unwrap_jasp_float(v["value"])
-    return v
-
-
-def unwrap_component_scalar(val: Any) -> Any:
-    """Unwrap QML `ComponentsList` 1-element list envelopes (e.g. `[0.5]` -> `0.5`)."""
-    v = unwrap_qml(val)
-    while isinstance(v, list) and len(v) == 1:
-        v = unwrap_qml(v[0])
-    if isinstance(v, list) and len(v) == 0:
-        return None
-    return v
-
-
-def extract_qml_types(raw: Any) -> list[str]:
-    """Extract `types` list from a QML `{value, types}` envelope."""
-    if isinstance(raw, dict) and "types" in raw:
-        t_raw = raw.get("types")
-        if isinstance(t_raw, list):
-            return [str(unwrap_component_scalar(t) or "") for t in t_raw if t is not None]
-        if isinstance(t_raw, str) and t_raw:
-            return [t_raw]
-    return []
-
-
-def coerce_str_list(val: Any) -> list[str]:
-    v = unwrap_qml(val)
-    if v is None:
-        return []
-    if isinstance(v, str):
-        return [v] if v else []
-    if isinstance(v, (list, tuple)):
-        out: list[str] = []
-        for item in v:
-            u = unwrap_component_scalar(item)
-            if isinstance(u, str) and u:
-                out.append(u)
-            elif u is not None and not isinstance(u, (dict, list)):
-                s = str(u)
-                if s:
-                    out.append(s)
-        return out
-    return []
-
-
-def coerce_single_str(val: Any, default: str = "") -> str:
-    v = unwrap_component_scalar(val)
-    if v is None:
-        return default
-    if isinstance(v, list):
-        first = unwrap_component_scalar(v[0]) if v else None
-        return str(first) if first is not None else default
-    return str(v)
-
-
-def coerce_bool(val: Any, default: bool = False) -> bool:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return bool(v)
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("true", "1", "yes"):
-            return True
-        if s in ("false", "0", "no", ""):
-            return False
-    return default
-
-
-def coerce_float(val: Any, default: float = 0.0) -> float:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return float(v)
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
-def coerce_int(val: Any, default: int = 0) -> int:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    try:
-        f = float(v)
-        if not math.isfinite(f):
-            return default
-        return int(round(f))
-    except (TypeError, ValueError):
-        return default
-
-
-def normalize_ci_level(val: Any, default: float = 0.95) -> float:
-    f = coerce_float(val, default)
-    if not math.isfinite(f) or f <= 0.0:
-        return default
-    if 1.0 < f < 100.0:
-        f = f / 100.0
-    if f >= 1.0:
-        return default
-    return f
-
-
-def normalize_alpha_level(val: Any, default: float = 0.05) -> float:
-    """Normalize a QML CIField storing a significance level (e.g. defaultValue: 5 -> 0.05, or 0.05 -> 0.05)."""
-    f = coerce_float(val, default)
-    if not math.isfinite(f) or f <= 0.0:
-        return default
-    if 1.0 <= f < 100.0:
-        f = f / 100.0
-    if f >= 1.0:
-        return default
-    return f
-
-
-def safe_slug_id(prefix: str, text: str, idx: int = 0) -> str:
-    """Create a D11-token-free deterministic ASCII node ID."""
-    decoded = jasp.decode(jasp.slug_node_id(text))
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", decoded).strip("_")
-    return f"{prefix}_{idx}_{cleaned}" if cleaned else f"{prefix}_{idx}"
-
-
-# ── Column Metadata & Numeric Helpers ────────────────────────────────────────
-
-
-_DURATION_TIME_UNIT_TO_US: dict[str, float] = {"ns": 1e-3, "us": 1.0, "ms": 1e3}
-_DURATION_UNIT_DIVISORS: dict[str, float] = {
-    "ms": 1_000.0,
-    "s": 1_000_000.0,
-    "min": 60_000_000.0,
-    "h": 3_600_000_000.0,
-    "d": 86_400_000_000.0,
-}
-
-
-def column_meta_to_dict(meta: jasp.ColumnMeta | None) -> dict[str, Any] | None:
-    """Serialize a `ColumnMeta` to a plain dict for CAS-safe step boundaries, or `None` if plain."""
-    if meta is None:
-        return None
-    has_rich = bool(
-        meta.semantic
-        or meta.currency_code
-        or meta.timezone
-        or meta.decimals is not None
-        or meta.duration_unit
-        or meta.unit_label
-        or meta.date_format
-        or meta.data_type in ("date", "datetime", "time", "duration", "decimal", "boolean")
-    )
-    if not has_rich:
-        return None
-    return {
-        "name": meta.name,
-        "display_name": meta.display_name,
-        "measure": meta.measure,
-        "data_type": meta.data_type,
-        "semantic": meta.semantic,
-        "currency_code": meta.currency_code,
-        "timezone": meta.timezone,
-        "decimals": meta.decimals,
-        "decimal_scale": meta.decimal_scale,
-        "duration_unit": meta.duration_unit,
-        "unit_label": meta.unit_label,
-        "date_format": meta.date_format,
-    }
-
-
-def series_to_numeric_float(
-    series: pl.Series,
-    meta: jasp.ColumnMeta | None = None,
-    *,
-    name: str | None = None,
-) -> pl.Series:
-    """Convert numeric, `Decimal`, `Duration`, or `Time` Polars Series to `Float64`."""
-    out_name = name if name is not None else series.name
-    if isinstance(series.dtype, pl.Duration):
-        tu = getattr(series.dtype, "time_unit", "us") or "us"
-        to_us = _DURATION_TIME_UNIT_TO_US.get(tu, 1.0)
-        du = meta.duration_unit if (meta is not None and meta.duration_unit in _DURATION_UNIT_DIVISORS) else "s"
-        divisor = _DURATION_UNIT_DIVISORS[du]
-        return (series.cast(pl.Int64).cast(pl.Float64) * (to_us / divisor)).alias(out_name)
-    if series.dtype == pl.Time:
-        return (series.cast(pl.Int64).cast(pl.Float64) / 1_000_000_000.0).alias(out_name)
-    return series.cast(pl.Float64, strict=False).alias(out_name)
+# ── Numeric Helpers ──────────────────────────────────────────────────────────
 
 
 def safe_mean(values: np.ndarray) -> float:
@@ -568,272 +351,7 @@ def fit_smoother_1d(
     return (x_grid, y_hat, y_hat - t_crit * se_hat, y_hat + t_crit * se_hat)
 
 
-# ── Strict Time / Date Interpretation (exact port of .tsPrepareData) ─────────
-
-
-_NUMBER_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
-_YEAR_MONTH_RE = re.compile(r"^[0-9]{4}\.[0-9]{1,2}$")
-_SHORT_DATE_RE = re.compile(r"^([0-9]{1,2})[-/.]([0-9]{1,2})(?:[-/.]([0-9]{1,2}))?\.?$")
-_DATE_RE = re.compile(
-    r"^([0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{4})"
-    r"(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?$"
-)
-_NONFINITE_STRS = frozenset({"Inf", "+Inf", "-Inf", "Infinity", "+Infinity", "-Infinity", "NaN", "NA"})
-
-_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-_LOWER_EPOCH = (dt.datetime(1, 1, 1, tzinfo=dt.timezone.utc) - _EPOCH).total_seconds()
-_UPPER_EPOCH = (dt.datetime(9999, 12, 31, tzinfo=dt.timezone.utc) - _EPOCH).total_seconds() + 86400.0
-
-
-def _valid_gregorian_date(year: int, month: int, day: int) -> bool:
-    if year < 1 or year > 9999 or month < 1 or month > 12 or day < 1:
-        return False
-    leap = (year % 4 == 0) and (year % 100 != 0 or year % 400 == 0)
-    days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-    return day <= days[month - 1]
-
-
-def _is_short_date(text: str) -> bool:
-    m = _SHORT_DATE_RE.match(text)
-    if not m:
-        return False
-    a, b = int(m.group(1)), int(m.group(2))
-    return 1 <= a <= 31 and 1 <= b <= 31 and min(a, b) <= 12
-
-
-def _utc_epoch_seconds(
-    year: int,
-    month: int,
-    day: int,
-    hour: int,
-    minute: int,
-    second: float,
-    offset_sec: int,
-) -> float:
-    base = dt.datetime(year, month, day, tzinfo=dt.timezone.utc)
-    return (base - _EPOCH).total_seconds() + hour * 3600.0 + minute * 60.0 + second - float(offset_sec)
-
-
-def epoch_to_iso_utc(epoch_sec: float) -> str:
-    d = _EPOCH + dt.timedelta(seconds=epoch_sec)
-    if d.microsecond:
-        return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{d.microsecond:06d}".rstrip("0") + "Z"
-    return d.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def epoch_to_display_utc(epoch_sec: float) -> str:
-    d = _EPOCH + dt.timedelta(seconds=epoch_sec)
-    if d.hour == 0 and d.minute == 0 and d.second == 0 and d.microsecond == 0:
-        return d.strftime("%Y-%m-%d")
-    return d.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def interpret_time_values(values: list[Any], dtype: pl.DataType | None = None) -> dict[str, Any]:
-    """Strict Time column interpreter matching `jaspDescriptives` / `jaspTimeSeries` `.tsInterpretTime`."""
-    n = len(values)
-    if n == 0:
-        return {"t": [], "status": "invalid", "affected_rows": [], "reason": "unsupported", "date_conventions": []}
-
-    def _fallback(status: str, rows: list[int], reason: str = "unsupported") -> dict[str, Any]:
-        return {
-            "t": [float(i + 1) for i in range(n)],
-            "status": status,
-            "affected_rows": rows,
-            "reason": reason,
-            "date_conventions": [],
-        }
-
-    # Native Date / Datetime columns
-    if dtype is not None and (dtype == pl.Date or isinstance(dtype, pl.Datetime)):
-        epochs: list[float] = []
-        bad: list[int] = []
-        for idx, v in enumerate(values):
-            if v is None:
-                bad.append(idx)
-                epochs.append(math.nan)
-            elif isinstance(v, dt.datetime):
-                v_utc = v.astimezone(dt.timezone.utc) if v.tzinfo else v.replace(tzinfo=dt.timezone.utc)
-                epochs.append((v_utc - _EPOCH).total_seconds())
-            elif isinstance(v, dt.date):
-                v_utc = dt.datetime(v.year, v.month, v.day, tzinfo=dt.timezone.utc)
-                epochs.append((v_utc - _EPOCH).total_seconds())
-            else:
-                bad.append(idx)
-                epochs.append(math.nan)
-        if bad:
-            return _fallback("invalid", bad, "missing")
-        return {"t": epochs, "status": "date", "affected_rows": [], "reason": None, "date_conventions": []}
-
-    # Native numeric columns (including Decimal128)
-    if dtype is not None and (dtype.is_float() or dtype.is_integer() or isinstance(dtype, pl.Decimal)):
-        nums: list[float] = []
-        bad = []
-        for idx, v in enumerate(values):
-            if v is None:
-                bad.append(idx)
-                nums.append(math.nan)
-            else:
-                f = float(v)
-                if not math.isfinite(f):
-                    bad.append(idx)
-                nums.append(f)
-        if bad:
-            return _fallback("invalid", bad, "missing")
-        return {"t": nums, "status": "numeric", "affected_rows": [], "reason": None, "date_conventions": []}
-
-    # Text / Categorical / Enum values
-    texts: list[str | None] = [None if v is None else str(v).strip() for v in values]
-    bad_missing: list[int] = []
-    for idx, t in enumerate(texts):
-        if t is None or t == "" or t in _NONFINITE_STRS:
-            bad_missing.append(idx)
-    if bad_missing:
-        return _fallback("invalid", bad_missing, "missing")
-
-    non_null_texts = [t for t in texts if t is not None]
-    if all(_NUMBER_RE.match(t) is not None for t in non_null_texts):
-        nums_s: list[float] = []
-        bad_nf: list[int] = []
-        for idx, t in enumerate(non_null_texts):
-            try:
-                f = float(t)
-            except ValueError:
-                f = math.nan
-            if not math.isfinite(f):
-                bad_nf.append(idx)
-            nums_s.append(f)
-        if bad_nf:
-            return _fallback("invalid", bad_nf, "missing")
-
-        if all(_YEAR_MONTH_RE.match(t) is not None for t in non_null_texts):
-            years_ym = [int(t.split(".")[0]) for t in non_null_texts]
-            months_ym = [int(t.split(".")[1]) for t in non_null_texts]
-            if all(y >= 1 and 1 <= m <= 12 for y, m in zip(years_ym, months_ym)):
-                order_idx = sorted(range(n), key=lambda k: (nums_s[k], k))
-                periods = [years_ym[k] * 12 + months_ym[k] for k in order_idx]
-                ordered_vals = [nums_s[k] for k in order_idx]
-                conflicts: set[int] = set()
-                for j in range(n - 1):
-                    pdiff = periods[j + 1] - periods[j]
-                    vdiff = ordered_vals[j + 1] - ordered_vals[j]
-                    if pdiff < 0 or (vdiff == 0.0 and pdiff != 0):
-                        conflicts.add(order_idx[j])
-                        conflicts.add(order_idx[j + 1])
-                if conflicts:
-                    return _fallback("ambiguous", sorted(conflicts), "yearMonth")
-        return {"t": nums_s, "status": "numeric", "affected_rows": [], "reason": None, "date_conventions": []}
-
-    # Strict date / datetime parsing
-    kinds = ["invalid"] * n
-    years = [0] * n
-    months = [0] * n
-    days = [0] * n
-    hours = [0] * n
-    minutes = [0] * n
-    seconds = [0.0] * n
-    offsets = [0] * n
-    has_zone = [False] * n
-    dmy_ok = [False] * n
-    mdy_ok = [False] * n
-    local_first = [0] * n
-    local_second = [0] * n
-
-    for idx, t in enumerate(non_null_texts):
-        m = _DATE_RE.match(t)
-        if not m:
-            if _is_short_date(t):
-                kinds[idx] = "ambiguous"
-            continue
-        date_txt = m.group(1)
-        seps = re.sub(r"[0-9]", "", date_txt)
-        if len(seps) != 2 or seps[0] != seps[1]:
-            continue
-        parts = re.split(r"[-/.]", date_txt)
-        hr = int(m.group(2)) if m.group(2) else 0
-        mn = int(m.group(3)) if m.group(3) else 0
-        sec = float((m.group(4) or "0") + (m.group(5) or "")) if m.group(4) else 0.0
-        if hr > 23 or mn > 59 or (not math.isfinite(sec)) or sec >= 60.0:
-            continue
-        zone = m.group(6) or ""
-        off_s = 0
-        if zone:
-            has_zone[idx] = True
-            if zone != "Z":
-                z_clean = zone.replace(":", "")
-                zh = int(z_clean[1:3])
-                zm = int(z_clean[3:5])
-                if zh > 23 or zm > 59:
-                    continue
-                off_s = (zh * 3600 + zm * 60) * (-1 if z_clean[0] == "-" else 1)
-        hours[idx], minutes[idx], seconds[idx], offsets[idx] = hr, mn, sec, off_s
-
-        if len(parts[0]) == 4:
-            yr, mo, dy = int(parts[0]), int(parts[1]), int(parts[2])
-            if _valid_gregorian_date(yr, mo, dy):
-                years[idx], months[idx], days[idx] = yr, mo, dy
-                kinds[idx] = "ymd"
-        else:
-            yr, p1, p2 = int(parts[2]), int(parts[0]), int(parts[1])
-            years[idx] = yr
-            local_first[idx], local_second[idx] = p1, p2
-            dmy_ok[idx] = _valid_gregorian_date(yr, p2, p1)
-            mdy_ok[idx] = _valid_gregorian_date(yr, p1, p2)
-            if dmy_ok[idx] or mdy_ok[idx]:
-                kinds[idx] = "local"
-
-    inconsistent: list[int] = []
-    local_indices = [i for i, k in enumerate(kinds) if k == "local"]
-    all_dmy = False
-    if local_indices:
-        all_dmy = all(dmy_ok[i] for i in local_indices)
-        all_mdy = all(mdy_ok[i] for i in local_indices)
-        if all_dmy ^ all_mdy:
-            for i in local_indices:
-                if all_dmy:
-                    days[i], months[i] = local_first[i], local_second[i]
-                else:
-                    months[i], days[i] = local_first[i], local_second[i]
-        else:
-            for i in local_indices:
-                kinds[i] = "ambiguous" if (all_dmy and all_mdy) else "invalid"
-            if not all_dmy and not all_mdy:
-                inconsistent = list(local_indices)
-
-    date_rows = [i for i, k in enumerate(kinds) if k in ("ymd", "local")]
-    if date_rows and any(has_zone[i] for i in date_rows) and not all(has_zone[i] for i in date_rows):
-        for i in date_rows:
-            kinds[i] = "ambiguous"
-
-    if inconsistent:
-        return _fallback("invalid", inconsistent, "inconsistent")
-    if any(k == "invalid" for k in kinds):
-        return _fallback("invalid", [i for i, k in enumerate(kinds) if k == "invalid"])
-    if any(k == "ambiguous" for k in kinds):
-        return _fallback("ambiguous", [i for i, k in enumerate(kinds) if k == "ambiguous"])
-
-    epochs_out: list[float] = []
-    bad_range: list[int] = []
-    for i in range(n):
-        ep = _utc_epoch_seconds(years[i], months[i], days[i], hours[i], minutes[i], seconds[i], offsets[i])
-        if (not math.isfinite(ep)) or ep < _LOWER_EPOCH or ep >= _UPPER_EPOCH:
-            bad_range.append(i)
-        epochs_out.append(ep)
-    if bad_range:
-        return _fallback("invalid", bad_range)
-
-    conventions: list[str] = []
-    if any(k == "ymd" for k in kinds):
-        conventions.append("ymd")
-    if local_indices:
-        conventions.append("dmy" if all_dmy else "mdy")
-
-    return {
-        "t": epochs_out,
-        "status": "date",
-        "affected_rows": [],
-        "reason": None,
-        "date_conventions": conventions,
-    }
+# ── Strict Time / Date Preparation (exact port of .tsPrepareData) ────────────
 
 
 @jasp.step(cache="auto")
@@ -864,7 +382,7 @@ def prepare_time_series_step(
         return {"empty": True, "notes": [], "error": None}
 
     dep_meta = sub.column_meta(dependent)
-    y_series = series_to_numeric_float(df.get_column(dependent), dep_meta)
+    y_series = jasp.series_to_numeric_float(df.get_column(dependent), dep_meta)
     y_list = [math.nan if v is None else float(v) for v in y_series.to_list()]
     row_nums = [int(r) + 1 for r in df.get_column("__row_id").to_list()]
     base_rids = [int(r) for r in df.get_column("__row_id").to_list()]
@@ -873,7 +391,7 @@ def prepare_time_series_step(
     cov_cols_raw: list[list[float]] = []
     for c in covariates:
         c_meta = sub.column_meta(c)
-        cs = series_to_numeric_float(df.get_column(c), c_meta)
+        cs = jasp.series_to_numeric_float(df.get_column(c), c_meta)
         cov_cols_raw.append([math.nan if v is None else float(v) for v in cs.to_list()])
 
     notes: list[dict[str, str]] = []
@@ -882,7 +400,7 @@ def prepare_time_series_step(
 
     if time_col:
         t_series = df.get_column(time_col)
-        interp = interpret_time_values(t_series.to_list(), dtype=t_series.dtype)
+        interp = jasp.interpret_time_values(t_series.to_list(), dtype=t_series.dtype)
     else:
         interp = {
             "t": [float(i + 1) for i in range(n)],
@@ -992,8 +510,8 @@ def prepare_time_series_step(
         end_exclusive = False
         if filter_by == "row":
             f_vals = [float(r) for r in row_nums]
-            r_start_u = unwrap_component_scalar(row_start_raw)
-            r_end_u = unwrap_component_scalar(row_end_raw)
+            r_start_u = jasp.qml.unwrap_component_scalar(row_start_raw)
+            r_end_u = jasp.qml.unwrap_component_scalar(row_end_raw)
             if r_start_u is None or r_start_u == "":
                 start_v = min(f_vals)
             else:
@@ -1030,8 +548,8 @@ def prepare_time_series_step(
                             "or assign a numeric variable to Time."
                         ),
                     }
-                ts_u = unwrap_component_scalar(time_start_raw)
-                te_u = unwrap_component_scalar(time_end_raw)
+                ts_u = jasp.qml.unwrap_component_scalar(time_start_raw)
+                te_u = jasp.qml.unwrap_component_scalar(time_end_raw)
                 if ts_u is None or ts_u == "":
                     start_v = min(f_vals)
                 else:
@@ -1058,7 +576,7 @@ def prepare_time_series_step(
                 ds = date_start_raw.strip()
                 de = date_end_raw.strip()
                 if ds:
-                    p_s = interpret_time_values([ds])
+                    p_s = jasp.interpret_time_values([ds])
                     if p_s["status"] != "date" or len(p_s["t"]) != 1:
                         return {
                             "empty": True,
@@ -1070,7 +588,7 @@ def prepare_time_series_step(
                         }
                     start_v = float(p_s["t"][0])
                 if de:
-                    p_e = interpret_time_values([de])
+                    p_e = jasp.interpret_time_values([de])
                     if p_e["status"] != "date" or len(p_e["t"]) != 1:
                         return {
                             "empty": True,
@@ -1109,8 +627,8 @@ def prepare_time_series_step(
             elif filter_by == "date":
                 err = (
                     "No observations have dates within the selected range. "
-                    f"The selected Time variable ranges from {epoch_to_display_utc(min(f_vals))} to "
-                    f"{epoch_to_display_utc(max(f_vals))} (UTC). "
+                    f"The selected Time variable ranges from {jasp.epoch_to_display_utc(min(f_vals))} to "
+                    f"{jasp.epoch_to_display_utc(max(f_vals))} (UTC). "
                     "Adjust the date limits, or choose Row number to filter spreadsheet rows."
                 )
             else:
@@ -1382,7 +900,7 @@ def build_ts_plot_step(
     line_rows: list[dict[str, Any]] = []
     pt_rows: list[dict[str, Any]] = []
     for idx, (tv, yv, rid) in enumerate(zip(t_list, y_list, base_rids)):
-        t_val: Any = epoch_to_iso_utc(tv) if is_date else float(tv)
+        t_val: Any = jasp.epoch_to_iso_utc(tv) if is_date else float(tv)
         if math.isfinite(yv):
             line_rows.append({"step": idx, "t": t_val, "y": float(yv)})
             pt_rows.append({"_row_id": int(rid), "step": idx, "t": t_val, "y": float(yv)})

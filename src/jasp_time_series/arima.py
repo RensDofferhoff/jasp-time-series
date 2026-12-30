@@ -20,7 +20,7 @@ from typing import Any, Literal, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from scipy import linalg as sp_linalg
 from scipy import optimize as sp_opt
 from scipy import stats as sp_stats
@@ -32,17 +32,9 @@ import jaspbayes_rs as jb
 from ._common import (
     build_acf_pacf_step,
     build_ts_plot_step,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
-    column_meta_to_dict,
     complete_series,
     compute_sample_acf,
-    extract_qml_types,
-    normalize_alpha_level,
-    normalize_ci_level,
     prepare_time_series_step,
-    unwrap_jasp_float,
 )
 from .stationarity import kpss_test
 
@@ -50,141 +42,75 @@ from .stationarity import kpss_test
 # ── Options Model (1:1 parity with ARIMATimeSeries.qml) ──────────────────────
 
 
-class ARIMATimeSeriesOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = ""
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    time: str = ""
-    time_types: list[str] = Field(default_factory=list, alias="time.types")
-    covariates: list[str] = Field(default_factory=list)
-    covariates_types: list[str] = Field(default_factory=list, alias="covariates.types")
+class ARIMATimeSeriesOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = ""
+    time: jasp.QmlVar = ""
+    covariates: jasp.QmlVars = Field(default_factory=list)
 
     # Filtering
-    filter: bool = False
-    filter_by: Literal["row", "time", "date"] = Field(default="row", alias="filterBy")
-    row_start: Any = Field(default=1, alias="rowStart")
-    row_end: Any = Field(default=100, alias="rowEnd")
-    time_start: Any = Field(default=1.0, alias="timeStart")
-    time_end: Any = Field(default=100.0, alias="timeEnd")
-    date_start: str = Field(default="", alias="dateStart")
-    date_end: str = Field(default="", alias="dateEnd")
+    filter: jasp.QmlBool = False
+    filter_by: Literal["row", "time", "date"] = "row"
+    row_start: Any = 1
+    row_end: Any = 100
+    time_start: Any = 1.0
+    time_end: Any = 100.0
+    date_start: jasp.QmlStr = ""
+    date_end: jasp.QmlStr = ""
 
     # Model
-    intercept: bool = True
-    seasonal: bool = False
-    period_specification: Literal["custom", "dominant"] = Field(
-        default="custom", alias="periodSpecification"
-    )
-    m: int = Field(default=12, ge=1)
-    model_specification: Literal["auto", "custom"] = Field(
-        default="auto", alias="modelSpecification"
-    )
-    model_specification_auto_ic: Literal["aicc", "aic", "bic"] = Field(
-        default="aicc", alias="modelSpecificationAutoIc"
-    )
-    p: int = Field(default=0, ge=0)
-    d: int = Field(default=0, ge=0)
-    q: int = Field(default=0, ge=0)
-    P: int = Field(default=0, ge=0)
-    D: int = Field(default=0, ge=0)
-    Q: int = Field(default=0, ge=0)
+    intercept: jasp.QmlBool = True
+    seasonal: jasp.QmlBool = False
+    period_specification: Literal["custom", "dominant"] = "custom"
+    m: jasp.QmlInt = Field(default=12, ge=1)
+    model_specification: Literal["auto", "custom"] = "auto"
+    model_specification_auto_ic: Literal["aicc", "aic", "bic"] = "aicc"
+    p: jasp.QmlInt = Field(default=0, ge=0)
+    d: jasp.QmlInt = Field(default=0, ge=0)
+    q: jasp.QmlInt = Field(default=0, ge=0)
+    P: jasp.QmlInt = Field(default=0, ge=0, alias="P")
+    D: jasp.QmlInt = Field(default=0, ge=0, alias="D")
+    Q: jasp.QmlInt = Field(default=0, ge=0, alias="Q")
 
     # Observed time series plot
-    time_series_plot: bool = Field(default=True, alias="timeSeriesPlot")
-    time_series_plot_type: Literal["points", "line", "both"] = Field(
-        default="both", alias="timeSeriesPlotType"
-    )
-    time_series_plot_distribution: Literal["density", "histogram", "none"] = Field(
-        default="none", alias="timeSeriesPlotDistribution"
-    )
+    time_series_plot: jasp.QmlBool = True
+    time_series_plot_type: Literal["points", "line", "both"] = "both"
+    time_series_plot_distribution: Literal["density", "histogram", "none"] = "none"
 
     # Residual diagnostics
-    residual_time_series: bool = Field(default=False, alias="residualTimeSeries")
-    residual_time_series_type: Literal["points", "line", "both"] = Field(
-        default="both", alias="residualTimeSeriesType"
-    )
-    residual_time_series_distribution: Literal["density", "histogram", "none"] = Field(
-        default="none", alias="residualTimeSeriesDistribution"
-    )
-    residual_qq: bool = Field(default=False, alias="residualQQ")
-    residual_acf: bool = Field(default=False, alias="residualAcf")
-    residual_acf_na_action: Literal["listwise", "longest"] = Field(
-        default="listwise", alias="residualAcfNaAction"
-    )
-    residual_acf_zero_lag: bool = Field(default=False, alias="residualAcfZeroLag")
-    residual_acf_ci: bool = Field(default=True, alias="residualAcfCi")
-    residual_acf_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="residualAcfCiLevel")
-    residual_ljung_box: bool = Field(default=False, alias="residualLjungBox")
-    residual_ljung_box_na_action: Literal["listwise", "longest"] = Field(
-        default="listwise", alias="residualLjungBoxNaAction"
-    )
-    ljung_box_significance_level: float = Field(
-        default=0.05, gt=0.0, lt=1.0, alias="ljungBoxSignificanceLevel"
-    )
-    residual_max_lag: int = Field(default=10, ge=1, alias="residualMaxLag")
-    residual_saved_to_data: bool = Field(default=False, alias="residualSavedToData")
-    residual_column: str = Field(default="", alias="residualColumn")
+    residual_time_series: jasp.QmlBool = False
+    residual_time_series_type: Literal["points", "line", "both"] = "both"
+    residual_time_series_distribution: Literal["density", "histogram", "none"] = "none"
+    residual_qq: jasp.QmlBool = Field(default=False, alias="residualQQ")
+    residual_acf: jasp.QmlBool = False
+    residual_acf_na_action: Literal["listwise", "longest"] = "listwise"
+    residual_acf_zero_lag: jasp.QmlBool = False
+    residual_acf_ci: jasp.QmlBool = True
+    residual_acf_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    residual_ljung_box: jasp.QmlBool = False
+    residual_ljung_box_na_action: Literal["listwise", "longest"] = "listwise"
+    ljung_box_significance_level: jasp.QmlFloat = Field(default=0.05, gt=0.0, lt=1.0)
+    residual_max_lag: jasp.QmlInt = Field(default=10, ge=1)
+    residual_saved_to_data: jasp.QmlBool = False
+    residual_column: jasp.QmlStr = ""
 
     # Forecasting
-    forecast_length: int = Field(default=0, ge=0, alias="forecastLength")
-    forecast_save_to_dataset: bool = Field(default=False, alias="forecastSaveToDataset")
-    forecast_save: str = Field(default="", alias="forecastSave")
-    forecast_time_series: bool = Field(default=False, alias="forecastTimeSeries")
-    forecast_time_series_type: Literal["points", "line", "both"] = Field(
-        default="both", alias="forecastTimeSeriesType"
-    )
-    forecast_time_series_observed: bool = Field(default=True, alias="forecastTimeSeriesObserved")
-    forecast_table: bool = Field(default=False, alias="forecastTable")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (
-            ("dependent", "dependent.types"),
-            ("time", "time.types"),
-            ("covariates", "covariates.types"),
-        ):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        return out
-
-    @field_validator("dependent_types", "time_types", "covariates", "covariates_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator(
-        "dependent", "time", "date_start", "date_end", "residual_column", "forecast_save", mode="before"
-    )
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("p", "d", "q", "P", "D", "Q", "forecast_length", mode="before")
-    @classmethod
-    def _v_nonneg_int(cls, v: Any) -> int:
-        return max(0, coerce_int(v, default=0))
-
-    @field_validator("m", "residual_max_lag", mode="before")
-    @classmethod
-    def _v_pos_int(cls, v: Any) -> int:
-        return max(1, coerce_int(v, default=1))
-
-    @field_validator("residual_acf_ci_level", mode="before")
-    @classmethod
-    def _v_ci(cls, v: Any) -> float:
-        return normalize_ci_level(v, default=0.95)
+    forecast_length: jasp.QmlInt = Field(default=0, ge=0)
+    forecast_save_to_dataset: jasp.QmlBool = False
+    forecast_save: jasp.QmlStr = ""
+    forecast_time_series: jasp.QmlBool = False
+    forecast_time_series_type: Literal["points", "line", "both"] = "both"
+    forecast_time_series_observed: jasp.QmlBool = True
+    forecast_table: jasp.QmlBool = False
 
     @field_validator("ljung_box_significance_level", mode="before")
     @classmethod
     def _v_alpha(cls, v: Any) -> float:
-        return normalize_alpha_level(v, default=0.05)
+        f = jasp.qml.coerce_float(v, default=0.05)
+        if not math.isfinite(f) or f <= 0.0:
+            return 0.05
+        if 1.0 <= f < 100.0:
+            f = f / 100.0
+        return f if 0.0 < f < 1.0 else 0.05
 
 
 # ── Jones (1980) / Monahan (1984) Stationarity & Invertibility Bijection ─────
@@ -1683,7 +1609,7 @@ def arima_time_series(data: jasp.Dataset, opts: ARIMATimeSeriesOptions) -> jasp.
     dep_meta_obj = data.column_meta(opts.dependent)
     time_meta_obj = data.column_meta(opts.time) if opts.time else None
     dep_meta_dict = (
-        column_meta_to_dict(dep_meta_obj)
+        jasp.column_meta_to_dict(dep_meta_obj)
         if (
             dep_meta_obj.semantic in ("currency", "percent", "unit", "fixed", "scientific")
             or dep_meta_obj.data_type in ("duration", "time")
@@ -1691,7 +1617,7 @@ def arima_time_series(data: jasp.Dataset, opts: ARIMATimeSeriesOptions) -> jasp.
         else None
     )
     time_meta_dict = (
-        column_meta_to_dict(time_meta_obj)
+        jasp.column_meta_to_dict(time_meta_obj)
         if (time_meta_obj is not None and time_meta_obj.data_type in ("date", "datetime"))
         else None
     )

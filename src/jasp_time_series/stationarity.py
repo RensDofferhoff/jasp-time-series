@@ -10,7 +10,7 @@ import math
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from scipy import optimize
 
 import jasp
@@ -18,147 +18,78 @@ import jasp
 from ._common import (
     build_acf_pacf_step,
     build_ts_plot_step,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
-    column_meta_to_dict,
     complete_series,
-    extract_qml_types,
-    normalize_ci_level,
     prepare_time_series_step,
-    unwrap_jasp_float,
 )
 
 
 # ── Options Model (1:1 parity with StationarityTimeSeries.qml) ───────────────
 
 
-class StationarityTimeSeriesOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = ""
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    time: str = ""
-    time_types: list[str] = Field(default_factory=list, alias="time.types")
+class StationarityTimeSeriesOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = ""
+    time: jasp.QmlVar = ""
 
     # Stationarity tests
-    adf_test: bool = Field(default=False, alias="adfTest")
-    pp_test_regression_coefficient: bool = Field(default=False, alias="ppTestRegressionCoefficient")
-    pp_test_studentized: bool = Field(default=False, alias="ppTestStudentized")
-    kpss_level: bool = Field(default=False, alias="kpssLevel")
-    kpss_trend: bool = Field(default=False, alias="kpssTrend")
-    test_na_action: Literal["listwise", "longest"] = Field(default="listwise", alias="testNaAction")
+    adf_test: jasp.QmlBool = False
+    pp_test_regression_coefficient: jasp.QmlBool = False
+    pp_test_studentized: jasp.QmlBool = False
+    kpss_level: jasp.QmlBool = False
+    kpss_trend: jasp.QmlBool = False
+    test_na_action: Literal["listwise", "longest"] = "listwise"
 
     # Filtering
-    filter: bool = False
-    filter_by: Literal["row", "time", "date"] = Field(default="row", alias="filterBy")
-    row_start: Any = Field(default=1, alias="rowStart")
-    row_end: Any = Field(default=100, alias="rowEnd")
-    time_start: Any = Field(default=1.0, alias="timeStart")
-    time_end: Any = Field(default=100.0, alias="timeEnd")
-    date_start: str = Field(default="", alias="dateStart")
-    date_end: str = Field(default="", alias="dateEnd")
+    filter: jasp.QmlBool = False
+    filter_by: Literal["row", "time", "date"] = "row"
+    row_start: Any = 1
+    row_end: Any = 100
+    time_start: Any = 1.0
+    time_end: Any = 100.0
+    date_start: jasp.QmlStr = ""
+    date_end: jasp.QmlStr = ""
 
     # Transformations
-    log: bool = False
-    log_base: Literal["10", "e"] = Field(default="10", alias="logBase")
-    root: bool = False
-    root_index: Literal["square", "cube"] = Field(default="square", alias="rootIndex")
-    box_cox: bool = Field(default=False, alias="boxCox")
-    box_cox_lambda_specification: Literal["auto", "custom"] = Field(
-        default="auto", alias="boxCoxLambdaSpecification"
-    )
-    box_cox_lambda: float = Field(default=0.0, ge=-5.0, le=5.0, alias="boxCoxLambda")
-    detrend: bool = False
-    polynomial_specification: Literal["auto", "custom"] = Field(
-        default="auto", alias="polynomialSpecification"
-    )
-    polynomial_specification_auto_max: int = Field(
-        default=5, ge=1, le=10, alias="polynomialSpecificationAutoMax"
-    )
-    polynomial_specification_auto_ic: Literal["aic", "bic"] = Field(
-        default="aic", alias="polynomialSpecificationAutoIc"
-    )
-    detrend_poly: int = Field(default=1, ge=1, le=10, alias="detrendPoly")
-    difference: bool = False
-    difference_lag: int = Field(default=1, ge=1, alias="differenceLag")
-    difference_order: int = Field(default=1, ge=1, alias="differenceOrder")
-    transformation_saved_to_data: bool = Field(default=False, alias="transformationSavedToData")
-    transformation_column: str = Field(default="", alias="transformationColumn")
+    log: jasp.QmlBool = False
+    log_base: Literal["10", "e"] = "10"
+    root: jasp.QmlBool = False
+    root_index: Literal["square", "cube"] = "square"
+    box_cox: jasp.QmlBool = False
+    box_cox_lambda_specification: Literal["auto", "custom"] = "auto"
+    box_cox_lambda: jasp.QmlFloat = Field(default=0.0, ge=-5.0, le=5.0)
+    detrend: jasp.QmlBool = False
+    polynomial_specification: Literal["auto", "custom"] = "auto"
+    polynomial_specification_auto_max: jasp.QmlInt = Field(default=5, ge=1, le=10)
+    polynomial_specification_auto_ic: Literal["aic", "bic"] = "aic"
+    detrend_poly: jasp.QmlInt = Field(default=1, ge=1, le=10)
+    difference: jasp.QmlBool = False
+    difference_lag: jasp.QmlInt = Field(default=1, ge=1)
+    difference_order: jasp.QmlInt = Field(default=1, ge=1)
+    transformation_saved_to_data: jasp.QmlBool = False
+    transformation_column: jasp.QmlStr = ""
 
     # Plots
-    time_series_plot: bool = Field(default=True, alias="timeSeriesPlot")
-    time_series_plot_type: Literal["points", "line", "both"] = Field(
-        default="both", alias="timeSeriesPlotType"
-    )
-    time_series_plot_distribution: Literal["density", "histogram", "none"] = Field(
-        default="none", alias="timeSeriesPlotDistribution"
-    )
+    time_series_plot: jasp.QmlBool = True
+    time_series_plot_type: Literal["points", "line", "both"] = "both"
+    time_series_plot_distribution: Literal["density", "histogram", "none"] = "none"
 
-    acf: bool = False
-    acf_na_action: Literal["listwise", "longest"] = Field(default="listwise", alias="acfNaAction")
-    acf_max_lag: int = Field(default=10, ge=1, alias="acfMaxLag")
-    acf_zero_lag: bool = Field(default=False, alias="acfZeroLag")
-    acf_ci: bool = Field(default=True, alias="acfCi")
-    acf_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="acfCiLevel")
-    acf_ci_type: Literal["whiteNoise", "movingAverage"] = Field(
-        default="whiteNoise", alias="acfCiType"
-    )
+    acf: jasp.QmlBool = False
+    acf_na_action: Literal["listwise", "longest"] = "listwise"
+    acf_max_lag: jasp.QmlInt = Field(default=10, ge=1)
+    acf_zero_lag: jasp.QmlBool = False
+    acf_ci: jasp.QmlBool = True
+    acf_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    acf_ci_type: Literal["whiteNoise", "movingAverage"] = "whiteNoise"
 
-    pacf: bool = False
-    pacf_na_action: Literal["listwise", "longest"] = Field(default="listwise", alias="pacfNaAction")
-    pacf_max_lag: int = Field(default=10, ge=1, alias="pacfMaxLag")
-    pacf_ci: bool = Field(default=True, alias="pacfCi")
-    pacf_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="pacfCiLevel")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (("dependent", "dependent.types"), ("time", "time.types")):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        return out
-
-    @field_validator("dependent_types", "time_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator(
-        "dependent", "time", "date_start", "date_end", "transformation_column", mode="before"
-    )
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator(
-        "polynomial_specification_auto_max",
-        "detrend_poly",
-        "difference_lag",
-        "difference_order",
-        "acf_max_lag",
-        "pacf_max_lag",
-        mode="before",
-    )
-    @classmethod
-    def _v_int(cls, v: Any) -> int:
-        return max(1, coerce_int(v, default=1))
+    pacf: jasp.QmlBool = False
+    pacf_na_action: Literal["listwise", "longest"] = "listwise"
+    pacf_max_lag: jasp.QmlInt = Field(default=10, ge=1)
+    pacf_ci: jasp.QmlBool = True
+    pacf_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
 
     @field_validator("box_cox_lambda", mode="before")
     @classmethod
     def _v_bc_lam(cls, v: Any) -> float:
-        return max(-5.0, min(5.0, coerce_float(v, default=0.0)))
-
-    @field_validator("acf_ci_level", "pacf_ci_level", mode="before")
-    @classmethod
-    def _v_ci(cls, v: Any) -> float:
-        return normalize_ci_level(v, default=0.95)
+        return max(-5.0, min(5.0, jasp.qml.coerce_float(v, default=0.0)))
 
 
 # ── Exact `tseries 0.10.59` Unit-Root & Stationarity Tests ───────────────────
@@ -745,7 +676,7 @@ def stationarity_time_series(data: jasp.Dataset, opts: StationarityTimeSeriesOpt
     dep_meta_obj = data.column_meta(opts.dependent)
     time_meta_obj = data.column_meta(opts.time) if opts.time else None
     dep_meta_dict = (
-        column_meta_to_dict(dep_meta_obj)
+        jasp.column_meta_to_dict(dep_meta_obj)
         if (
             dep_meta_obj.semantic in ("currency", "percent", "unit", "fixed", "scientific")
             or dep_meta_obj.data_type in ("duration", "time")
@@ -753,7 +684,7 @@ def stationarity_time_series(data: jasp.Dataset, opts: StationarityTimeSeriesOpt
         else None
     )
     time_meta_dict = (
-        column_meta_to_dict(time_meta_obj)
+        jasp.column_meta_to_dict(time_meta_obj)
         if (time_meta_obj is not None and time_meta_obj.data_type in ("date", "datetime"))
         else None
     )

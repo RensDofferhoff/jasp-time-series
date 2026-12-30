@@ -8,7 +8,7 @@ from typing import Any, Literal
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field
 
 import jasp
 
@@ -17,121 +17,62 @@ from ._common import (
     _tooltip_format_for_meta,
     build_acf_pacf_step,
     build_ts_plot_step,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
-    column_meta_to_dict,
-    extract_qml_types,
     fit_smoother_1d,
-    normalize_ci_level,
     prepare_time_series_step,
     safe_corrcoef_pair,
     safe_mean,
     safe_std,
     safe_var,
-    unwrap_jasp_float,
 )
 
 
-class DescriptivesTimeSeriesOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = ""
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    time: str = ""
-    time_types: list[str] = Field(default_factory=list, alias="time.types")
-    descriptives_table_transposed: bool = Field(default=False, alias="descriptivesTableTransposed")
+class DescriptivesTimeSeriesOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = ""
+    time: jasp.QmlVar = ""
+    descriptives_table_transposed: jasp.QmlBool = False
 
     # Filtering
-    filter: bool = False
-    filter_by: Literal["row", "time", "date"] = Field(default="row", alias="filterBy")
-    row_start: Any = Field(default=1, alias="rowStart")
-    row_end: Any = Field(default=100, alias="rowEnd")
-    time_start: Any = Field(default=1.0, alias="timeStart")
-    time_end: Any = Field(default=100.0, alias="timeEnd")
-    date_start: str = Field(default="", alias="dateStart")
-    date_end: str = Field(default="", alias="dateEnd")
+    filter: jasp.QmlBool = False
+    filter_by: Literal["row", "time", "date"] = "row"
+    row_start: Any = 1
+    row_end: Any = 100
+    time_start: Any = 1.0
+    time_end: Any = 100.0
+    date_start: jasp.QmlStr = ""
+    date_end: jasp.QmlStr = ""
 
     # Time series plot
-    time_series_plot: bool = Field(default=True, alias="timeSeriesPlot")
-    time_series_plot_type: Literal["points", "line", "both"] = Field(
-        default="both", alias="timeSeriesPlotType"
-    )
-    time_series_plot_distribution: Literal["density", "histogram", "none"] = Field(
-        default="none", alias="timeSeriesPlotDistribution"
-    )
+    time_series_plot: jasp.QmlBool = True
+    time_series_plot_type: Literal["points", "line", "both"] = "both"
+    time_series_plot_distribution: Literal["density", "histogram", "none"] = "none"
 
     # Lag plot
-    lag_plot: bool = Field(default=False, alias="lagPlot")
-    lag_plot_lag: int = Field(default=1, ge=1, alias="lagPlotLag")
-    lag_plot_regression_line: bool = Field(default=True, alias="lagPlotRegressionLine")
-    lag_plot_regression_type: Literal["smooth", "linear"] = Field(
-        default="smooth", alias="lagPlotRegressionType"
-    )
-    lag_plot_regression_ci: bool = Field(default=True, alias="lagPlotRegressionCi")
-    lag_plot_regression_ci_level: float = Field(
-        default=0.95, gt=0.0, lt=1.0, alias="lagPlotRegressionCiLevel"
-    )
+    lag_plot: jasp.QmlBool = False
+    lag_plot_lag: jasp.QmlInt = Field(default=1, ge=1)
+    lag_plot_regression_line: jasp.QmlBool = True
+    lag_plot_regression_type: Literal["smooth", "linear"] = "smooth"
+    lag_plot_regression_ci: jasp.QmlBool = True
+    lag_plot_regression_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
 
     # ACF
-    acf: bool = False
-    acf_na_action: Literal["listwise", "longest"] = Field(default="listwise", alias="acfNaAction")
-    acf_max_lag: int = Field(default=10, ge=1, alias="acfMaxLag")
-    acf_zero_lag: bool = Field(default=False, alias="acfZeroLag")
-    acf_ci: bool = Field(default=True, alias="acfCi")
-    acf_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="acfCiLevel")
-    acf_ci_type: Literal["whiteNoise", "movingAverage"] = Field(
-        default="whiteNoise", alias="acfCiType"
-    )
+    acf: jasp.QmlBool = False
+    acf_na_action: Literal["listwise", "longest"] = "listwise"
+    acf_max_lag: jasp.QmlInt = Field(default=10, ge=1)
+    acf_zero_lag: jasp.QmlBool = False
+    acf_ci: jasp.QmlBool = True
+    acf_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    acf_ci_type: Literal["whiteNoise", "movingAverage"] = "whiteNoise"
 
     # PACF
-    pacf: bool = False
-    pacf_na_action: Literal["listwise", "longest"] = Field(default="listwise", alias="pacfNaAction")
-    pacf_max_lag: int = Field(default=10, ge=1, alias="pacfMaxLag")
-    pacf_ci: bool = Field(default=True, alias="pacfCi")
-    pacf_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="pacfCiLevel")
+    pacf: jasp.QmlBool = False
+    pacf_na_action: Literal["listwise", "longest"] = "listwise"
+    pacf_max_lag: jasp.QmlInt = Field(default=10, ge=1)
+    pacf_ci: jasp.QmlBool = True
+    pacf_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
 
     # Plot sizing
-    plot_width: int = Field(default=480, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=320, ge=100, le=2400, alias="plotHeight")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (("dependent", "dependent.types"), ("time", "time.types")):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        return out
-
-    @field_validator("dependent_types", "time_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator("dependent", "time", "date_start", "date_end", mode="before")
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("lag_plot_lag", "acf_max_lag", "pacf_max_lag", "plot_width", "plot_height", mode="before")
-    @classmethod
-    def _v_int(cls, v: Any) -> int:
-        return max(1, coerce_int(v, default=1))
-
-    @field_validator(
-        "lag_plot_regression_ci_level",
-        "acf_ci_level",
-        "pacf_ci_level",
-        mode="before",
-    )
-    @classmethod
-    def _v_ci(cls, v: Any) -> float:
-        return normalize_ci_level(v, default=0.95)
+    plot_width: jasp.QmlInt = Field(default=480, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=320, ge=100, le=2400)
 
 
 @jasp.step(cache="auto")
@@ -343,7 +284,7 @@ def descriptives_time_series(data: jasp.Dataset, opts: DescriptivesTimeSeriesOpt
     dep_meta_obj = data.column_meta(opts.dependent)
     time_meta_obj = data.column_meta(opts.time) if opts.time else None
     dep_meta_dict = (
-        column_meta_to_dict(dep_meta_obj)
+        jasp.column_meta_to_dict(dep_meta_obj)
         if (
             dep_meta_obj.semantic in ("currency", "percent", "unit", "fixed", "scientific")
             or dep_meta_obj.data_type in ("duration", "time")
@@ -351,7 +292,7 @@ def descriptives_time_series(data: jasp.Dataset, opts: DescriptivesTimeSeriesOpt
         else None
     )
     time_meta_dict = (
-        column_meta_to_dict(time_meta_obj)
+        jasp.column_meta_to_dict(time_meta_obj)
         if (time_meta_obj is not None and time_meta_obj.data_type in ("date", "datetime"))
         else None
     )
