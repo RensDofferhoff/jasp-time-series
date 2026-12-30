@@ -1,354 +1,35 @@
-"""Shared QML coercion, strict Time/Date preparation, ACF/PACF, and Vega-Lite v6 plot helpers for `jaspTimeSeriesNeo`."""
+"""Shared strict Time/Date preparation and CAS-cached Vega-Lite v6 step helpers for `jaspTimeSeriesNeo`.
+
+Delegates numerical primitives (`safe_mean`, `safe_std`, `safe_var`, `safe_corrcoef_pair`,
+`fit_smoother_1d`, `complete_series`, `compute_sample_acf`, `compute_sample_pacf`,
+`compute_acf_bartlett_bounds`) to `jasp_stats` and chart/KDE builders (`fft_gaussian_kde`,
+`time_axis_encoding`, `time_series_chart`, `acf_pacf_chart`) to `jasp_graphs`.
+"""
 
 from __future__ import annotations
 
 import math
 import re
-from typing import Any, Literal, Sequence
+from typing import Any, Literal
 
-import altair as alt
 import numpy as np
-import polars as pl
 from scipy import stats as sp_stats
 
 import jasp
 import jasp_graphs as jg
-from jasp_stats import bw_nrd0
-
-
-# ── Numeric Helpers ──────────────────────────────────────────────────────────
-
-
-def safe_mean(values: np.ndarray) -> float:
-    arr = np.asarray(values, dtype=np.float64)
-    n = len(arr)
-    if n == 0:
-        return math.nan
-    with np.errstate(over="ignore", invalid="ignore"):
-        mu = float(np.mean(arr))
-    if math.isfinite(mu):
-        return mu
-    scale = float(np.max(np.abs(arr)))
-    if scale == 0.0 or not math.isfinite(scale):
-        return math.nan
-    return float(np.mean(arr / scale)) * scale
-
-
-def safe_std(values: np.ndarray, *, ddof: int = 1) -> float:
-    arr = np.asarray(values, dtype=np.float64)
-    n = len(arr)
-    if n <= ddof or not bool(np.all(np.isfinite(arr))):
-        return math.nan
-    if bool(np.all(arr == arr[0])):
-        return 0.0
-    mu = safe_mean(arr)
-    if not math.isfinite(mu):
-        return math.nan
-    d = arr - mu
-    scale = float(np.max(np.abs(d)))
-    if scale == 0.0:
-        return 0.0
-    if not math.isfinite(scale):
-        return math.nan
-    ds = d / scale
-    return float(scale * math.sqrt(float(np.dot(ds, ds)) / (n - ddof)))
-
-
-def safe_var(values: np.ndarray, *, ddof: int = 1) -> float:
-    sd = safe_std(values, ddof=ddof)
-    if not math.isfinite(sd):
-        return math.nan
-    with np.errstate(over="ignore"):
-        return float(sd * sd)
-
-
-def safe_corrcoef_pair(xi: np.ndarray, xj: np.ndarray) -> float:
-    n = len(xi)
-    if n < 2:
-        return math.nan
-    di = xi - safe_mean(xi)
-    dj = xj - safe_mean(xj)
-    si = float(np.max(np.abs(di)))
-    sj = float(np.max(np.abs(dj)))
-    if si == 0.0 or sj == 0.0 or not (math.isfinite(si) and math.isfinite(sj)):
-        return math.nan
-    ui = di / si
-    uj = dj / sj
-    denom = math.sqrt(float(np.dot(ui, ui)) * float(np.dot(uj, uj)))
-    if denom == 0.0 or not math.isfinite(denom):
-        return math.nan
-    r = float(np.dot(ui, uj)) / denom
-    return float(max(-1.0, min(1.0, r)))
-
-
-def safe_bw_nrd0(values: np.ndarray) -> float:
-    arr = np.asarray(values, dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    n = len(arr)
-    if n < 2:
-        return 1.0
-    if bool(np.all(arr == arr[0])):
-        lo = abs(float(arr[0])) if abs(float(arr[0])) > 0.0 else 1.0
-        return 0.9 * lo * (n ** (-0.2))
-    mu = safe_mean(arr)
-    d = arr - mu
-    scale = float(np.max(np.abs(d)))
-    if scale == 0.0 or not math.isfinite(scale):
-        return 1.0
-    return float(bw_nrd0(d / scale)) * scale
-
-
-def fft_gaussian_kde(
-    values: np.ndarray,
-    *,
-    n_grid: int = 256,
-    bw: float | None = None,
-    cut: float = 3.0,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Fast O(N + M log M) binned FFT Gaussian KDE matching R `stats::density.default`."""
-    arr = np.asarray(values, dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    n = len(arr)
-    if n < 2:
-        raise ValueError("KDE requires at least 2 finite values")
-    bandwidth = bw if (bw is not None and bw > 0.0) else safe_bw_nrd0(arr)
-    if bandwidth <= 0.0 or not math.isfinite(bandwidth):
-        raise ValueError("KDE bandwidth must be positive and finite")
-
-    mu = safe_mean(arr)
-    d = arr - mu
-    scale = max(float(np.max(np.abs(d))), bandwidth)
-    if scale <= 0.0 or not math.isfinite(scale):
-        scale = 1.0
-    u = d / scale
-    bw_u = bandwidth / scale
-
-    lo = float(u.min()) - cut * bw_u
-    hi = float(u.max()) + cut * bw_u
-    if hi <= lo:
-        hi = lo + 1.0
-    m = 1
-    while m < n_grid:
-        m <<= 1
-    step = (hi - lo) / (m - 1)
-    pos = (u - lo) / step
-    idx_lo = np.floor(pos).astype(np.int64)
-    frac = pos - idx_lo
-    weights = np.zeros(2 * m, dtype=np.float64)
-    valid_lo = (idx_lo >= 0) & (idx_lo < m)
-    valid_hi = (idx_lo + 1 >= 0) & (idx_lo + 1 < m)
-    np.add.at(weights, idx_lo[valid_lo], (1.0 - frac[valid_lo]) / n)
-    np.add.at(weights, idx_lo[valid_hi] + 1, frac[valid_hi] / n)
-
-    kords = np.fft.fftfreq(2 * m, d=step)
-    kernel_ft = np.exp(-2.0 * (math.pi * bw_u * kords) ** 2)
-    y_full = np.fft.ifft(np.fft.fft(weights) * kernel_ft).real / step
-    with np.errstate(over="ignore", under="ignore"):
-        y_grid = np.maximum(0.0, y_full[:m]) / scale
-    x_grid = mu + np.linspace(lo, hi, m) * scale
-    return x_grid, y_grid, bandwidth
-
-
-# ── Pure-NumPy Smoothers (OLS & Cleveland LOESS) ─────────────────────────────
-
-
-def _loess_eval_weights(x: np.ndarray, x0: float, q: int) -> tuple[np.ndarray, np.ndarray]:
-    n = len(x)
-    dist = np.abs(x - x0)
-    idx = np.argsort(dist, kind="mergesort")[:q]
-    d_max = float(dist[idx[-1]])
-    if d_max <= 0.0:
-        row = np.zeros(n, dtype=np.float64)
-        row[idx] = 1.0 / len(idx)
-        return idx, row
-
-    u = dist[idx] / d_max
-    w = np.where(u < 1.0, (1.0 - u**3) ** 3, 0.0)
-    if int(np.sum(w > 0.0)) < min(3, q):
-        u = dist[idx] / (d_max * 1.0001)
-        w = (1.0 - u**3) ** 3
-
-    x_sub = x[idx]
-    xw = (x_sub - x0) / d_max
-    n_uniq = int(np.unique(x_sub[w > 0.0]).size)
-    deg = 2 if (n_uniq >= 3 and q >= 4) else (1 if n_uniq >= 2 else 0)
-
-    while deg >= 1:
-        cols = [np.ones(len(idx), dtype=np.float64), xw]
-        if deg == 2:
-            cols.append(xw * xw)
-        X = np.column_stack(cols)
-        XtW = X.T * w
-        XtWX = XtW @ X
-        e0 = np.zeros(deg + 1, dtype=np.float64)
-        e0[0] = 1.0
-        try:
-            cond = float(np.linalg.cond(XtWX))
-            if math.isfinite(cond) and cond < 1e10:
-                c = np.linalg.solve(XtWX, e0)
-                row = np.zeros(n, dtype=np.float64)
-                row[idx] = c @ XtW
-                return idx, row
-        except np.linalg.LinAlgError:
-            pass
-        deg -= 1
-
-    w_sum = float(np.sum(w))
-    row = np.zeros(n, dtype=np.float64)
-    row[idx] = w / w_sum if w_sum > 0.0 else (1.0 / len(idx))
-    return idx, row
-
-
-def _loess_1d(
-    x: np.ndarray,
-    y: np.ndarray,
-    x_eval: np.ndarray,
-    *,
-    span: float = 0.75,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    n = len(x)
-    if n < 3:
-        if n == 2 and float(np.ptp(x)) > 0.0:
-            slope, intercept = np.polyfit(x, y, 1)
-            y_hat = intercept + slope * x_eval
-        else:
-            y_hat = np.full(len(x_eval), float(np.mean(y)), dtype=np.float64)
-        return y_hat, np.zeros_like(y_hat), 1.0
-
-    y_mid = 0.5 * (float(np.min(y)) + float(np.max(y)))
-    y_scale = float(np.max(np.abs(y - y_mid)))
-    ys = (y - y_mid) / y_scale if (y_scale > 0.0 and math.isfinite(y_scale)) else np.zeros_like(y)
-
-    q = max(3, min(n, int(math.floor(span * n))))
-    y_hat = np.empty(len(x_eval), dtype=np.float64)
-    se_hat = np.empty(len(x_eval), dtype=np.float64)
-
-    if n <= 1000:
-        L = np.vstack([_loess_eval_weights(x, float(xi), q)[1] for xi in x])
-        r = ys - (L @ ys)
-        I_L = np.eye(n, dtype=np.float64) - L
-        M = I_L.T @ I_L
-        delta1 = max(1.0, float(np.trace(M)))
-        delta2 = max(1.0, float(np.sum(M * M)))
-        df_eff = max(1.0, (delta1 * delta1) / delta2)
-        s = math.sqrt(max(0.0, float(np.sum(r * r)) / delta1))
-        for idx, x0 in enumerate(x_eval.tolist()):
-            _, l0 = _loess_eval_weights(x, float(x0), q)
-            y_hat[idx] = y_mid + float(l0 @ ys) * y_scale
-            se_hat[idx] = (s * math.sqrt(max(0.0, float(np.sum(l0 * l0))))) * y_scale
-        return y_hat, se_hat, df_eff
-
-    df_eff = float(max(1, n - 4))
-    for idx, x0 in enumerate(x_eval.tolist()):
-        dist = np.abs(x - float(x0))
-        order = np.argpartition(dist, q - 1)[:q]
-        d_max = float(np.max(dist[order]))
-        if d_max <= 0.0:
-            y_hat[idx] = safe_mean(y[order])
-            se_hat[idx] = safe_std(y[order], ddof=1) / math.sqrt(q) if q > 1 else 0.0
-            continue
-        u = dist[order] / (d_max * 1.0001)
-        w = (1.0 - u**3) ** 3
-        x_sub = x[order]
-        xw = (x_sub - float(x0)) / d_max
-        yw = ys[order]
-        n_uniq = int(np.unique(x_sub).size)
-        deg = 2 if (n_uniq >= 3 and q >= 4) else (1 if n_uniq >= 2 else 0)
-        if deg == 0:
-            y_hat[idx] = y_mid + float(np.average(yw, weights=w)) * y_scale
-            se_hat[idx] = 0.0
-            continue
-        cols = [np.ones(q, dtype=np.float64), xw] + ([xw * xw] if deg == 2 else [])
-        X = np.column_stack(cols)
-        xtwx = (X.T * w) @ X
-        xtw2x = (X.T * (w * w)) @ X
-        xtwy = (X.T * w) @ yw
-        try:
-            reg = xtwx + 1e-12 * np.eye(deg + 1)
-            beta = np.linalg.solve(reg, xtwy)
-            resid = yw - (X @ beta)
-            eff_df = max(1.0, float(np.sum(w)) - (deg + 1))
-            s2 = float(np.sum(w * resid * resid)) / eff_df
-            inv_xtwx = np.linalg.inv(reg)
-            cov = inv_xtwx @ xtw2x @ inv_xtwx
-            y_hat[idx] = y_mid + float(beta[0]) * y_scale
-            se_hat[idx] = math.sqrt(max(0.0, s2 * float(cov[0, 0]))) * y_scale
-        except np.linalg.LinAlgError:
-            y_hat[idx] = y_mid + float(np.average(yw, weights=w)) * y_scale
-            se_hat[idx] = 0.0
-    return y_hat, se_hat, df_eff
-
-
-def fit_smoother_1d(
-    x: np.ndarray,
-    y: np.ndarray,
-    *,
-    method: str = "loess",
-    ci_level: float = 0.95,
-    n_grid: int = 80,
-    span: float = 0.75,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    x_arr = np.asarray(x, dtype=np.float64)
-    y_arr = np.asarray(y, dtype=np.float64)
-    mask = np.isfinite(x_arr) & np.isfinite(y_arr)
-    x_arr, y_arr = x_arr[mask], y_arr[mask]
-    n = len(x_arr)
-    if n < 2:
-        return None
-    x_min, x_max = float(np.min(x_arr)), float(np.max(x_arr))
-    if x_max <= x_min:
-        return None
-
-    m = method.strip().lower()
-    if m == "none":
-        return None
-
-    x_grid = np.linspace(x_min, x_max, n_grid)
-    n_uniq = int(np.unique(x_arr).size)
-
-    if m in ("loess", "smooth", "gam"):
-        if n < 4 or n_uniq < 3:
-            m = "lm"
-        else:
-            y_hat, se_hat, df_eff = _loess_1d(x_arr, y_arr, x_grid, span=span)
-            t_crit = float(sp_stats.t.ppf(0.5 + 0.5 * ci_level, df=max(1.0, df_eff)))
-            return (x_grid, y_hat, y_hat - t_crit * se_hat, y_hat + t_crit * se_hat)
-
-    deg = 1
-    if n <= deg + 1:
-        xs = (x_arr - x_min) / (x_max - x_min)
-        xg = (x_grid - x_min) / (x_max - x_min)
-        X = np.vander(xs, N=deg + 1, increasing=True)
-        Xg = np.vander(xg, N=deg + 1, increasing=True)
-        beta, *_ = np.linalg.lstsq(X, y_arr, rcond=None)
-        y_hat = Xg @ beta
-        return (x_grid, y_hat, y_hat.copy(), y_hat.copy())
-
-    x_mid = 0.5 * (x_min + x_max)
-    x_half = 0.5 * (x_max - x_min)
-    xs = (x_arr - x_mid) / x_half
-    xg = (x_grid - x_mid) / x_half
-    y_min, y_max = float(y_arr.min()), float(y_arr.max())
-    y_mid = 0.5 * (y_min + y_max)
-    y_scale = float(np.max(np.abs(y_arr - y_mid)))
-    ys = (y_arr - y_mid) / y_scale if (y_scale > 0.0 and math.isfinite(y_scale)) else np.zeros_like(y_arr)
-    X = np.vander(xs, N=deg + 1, increasing=True)
-    Xg = np.vander(xg, N=deg + 1, increasing=True)
-    beta, *_ = np.linalg.lstsq(X, ys, rcond=None)
-    y_hat_s = Xg @ beta
-    resid = ys - (X @ beta)
-    df_resid = max(1, n - (deg + 1))
-    s2 = float(np.sum(resid * resid)) / df_resid
-    try:
-        xtx_inv = np.linalg.pinv(X.T @ X)
-        var_pred = np.maximum(0.0, s2 * np.sum((Xg @ xtx_inv) * Xg, axis=1))
-        se_hat_s = np.sqrt(var_pred)
-    except np.linalg.LinAlgError:
-        se_hat_s = np.zeros_like(y_hat_s)
-    y_hat = y_mid + y_hat_s * y_scale
-    se_hat = se_hat_s * y_scale
-    t_crit = float(sp_stats.t.ppf(0.5 + 0.5 * ci_level, df=df_resid))
-    return (x_grid, y_hat, y_hat - t_crit * se_hat, y_hat + t_crit * se_hat)
+from jasp_graphs import bw_nrd0 as safe_bw_nrd0, fft_gaussian_kde
+from jasp_graphs.timeseries import acf_pacf_chart, time_axis_encoding, time_series_chart
+from jasp_stats.correlations import safe_corrcoef_pair
+from jasp_stats.moments import safe_mean, safe_std, safe_var
+from jasp_stats.timeseries import (
+    complete_series,
+    compute_acf_bartlett_bounds,
+    compute_sample_acf,
+    compute_sample_pacf,
+    fit_smoother_1d,
+    loess_1d as _loess_1d,
+    loess_eval_weights as _loess_eval_weights,
+)
 
 
 # ── Strict Time / Date Preparation (exact port of .tsPrepareData) ────────────
@@ -683,144 +364,7 @@ def prepare_time_series_step(
     }
 
 
-# ── Complete Series Policy & Exact ACF / PACF / Bartlett Formulas ────────────
-
-
-def complete_series(
-    y: np.ndarray,
-    missing_values: Literal["listwise", "longest"] = "listwise",
-) -> dict[str, Any]:
-    """Select complete calculation input matching `.tsCompleteSeries`."""
-    arr = np.asarray(y, dtype=np.float64)
-    n_total = len(arr)
-    if bool(np.any(np.isinf(arr))):
-        return {
-            "y": np.array([], dtype=np.float64),
-            "indices": [],
-            "error": "The series contains infinite values. Resolve these values before calculating this output.",
-            "note": None,
-        }
-    obs_mask = ~np.isnan(arr)
-    obs_idx = np.flatnonzero(obs_mask)
-    if len(obs_idx) == 0:
-        return {
-            "y": np.array([], dtype=np.float64),
-            "indices": [],
-            "error": "The selected series contains no observed values.",
-            "note": None,
-        }
-
-    if len(obs_idx) == n_total:
-        indices = list(range(n_total))
-    elif missing_values == "listwise":
-        indices = obs_idx.tolist()
-    else:
-        best_start, best_len = 0, 0
-        cur_start, cur_len = 0, 0
-        for i, ok in enumerate(obs_mask.tolist()):
-            if ok:
-                if cur_len == 0:
-                    cur_start = i
-                cur_len += 1
-                if cur_len > best_len:
-                    best_start, best_len = cur_start, cur_len
-            else:
-                cur_len = 0
-        indices = list(range(best_start, best_start + best_len))
-
-    if len(indices) < 2:
-        return {
-            "y": np.array([], dtype=np.float64),
-            "indices": [],
-            "error": "The selected observations contain fewer than two values. Select a range with more observed values.",
-            "note": None,
-        }
-    vals = arr[indices]
-    if bool(np.all(vals == vals[0])) or float(np.ptp(vals)) == 0.0:
-        return {
-            "y": np.array([], dtype=np.float64),
-            "indices": [],
-            "error": "The selected observations contain no variation. This calculation requires varying observations.",
-            "note": None,
-        }
-
-    note: str | None = None
-    if len(indices) != n_total:
-        if missing_values == "listwise":
-            note = (
-                f"Missing observations were omitted for this calculation ({len(indices)} of {n_total} "
-                "observations retained), so the remaining observations are treated as consecutive time steps "
-                "and any internal gaps are ignored."
-            )
-        else:
-            note = (
-                f"This calculation uses {len(indices)} of {n_total} observation steps: "
-                f"steps {indices[0] + 1} to {indices[-1] + 1} in analysis order. "
-                "The data and saved values are unchanged."
-            )
-    return {"y": vals, "indices": indices, "error": None, "note": note}
-
-
-def compute_sample_acf(y: np.ndarray, max_lag: int) -> tuple[np.ndarray, np.ndarray]:
-    """Exact sample autocorrelation matching R `stats::acf(y, plot=FALSE, lag.max=max_lag)`."""
-    arr = np.asarray(y, dtype=np.float64)
-    n = len(arr)
-    eff_lag = min(max(1, int(max_lag)), n - 1)
-    d = arr - safe_mean(arr)
-    scale = float(np.max(np.abs(d)))
-    if scale == 0.0 or not math.isfinite(scale):
-        return (np.arange(eff_lag + 1, dtype=np.int64), np.full(eff_lag + 1, np.nan))
-    ds = d / scale
-    c0 = float(np.dot(ds, ds))
-    if c0 <= 0.0 or not math.isfinite(c0):
-        return (np.arange(eff_lag + 1, dtype=np.int64), np.full(eff_lag + 1, np.nan))
-    r = np.empty(eff_lag + 1, dtype=np.float64)
-    r[0] = 1.0
-    for k in range(1, eff_lag + 1):
-        r[k] = float(np.dot(ds[: n - k], ds[k:])) / c0
-    return (np.arange(eff_lag + 1, dtype=np.int64), r)
-
-
-def compute_sample_pacf(y: np.ndarray, max_lag: int) -> tuple[np.ndarray, np.ndarray]:
-    """Exact Yule-Walker / Durbin-Levinson PACF matching R `stats::pacf(y, plot=FALSE, lag.max=max_lag)`."""
-    _, r_all = compute_sample_acf(y, max_lag)
-    eff_lag = len(r_all) - 1
-    if eff_lag < 1 or not bool(np.all(np.isfinite(r_all))):
-        return (np.arange(1, eff_lag + 1, dtype=np.int64), np.full(max(0, eff_lag), np.nan))
-
-    r = r_all[1:]
-    pacf = np.empty(eff_lag, dtype=np.float64)
-    phi_prev = np.zeros(eff_lag, dtype=np.float64)
-
-    for k in range(eff_lag):
-        if k == 0:
-            pacf[0] = r[0]
-            phi_prev[0] = r[0]
-        else:
-            num = r[k] - float(np.dot(phi_prev[:k], r[k - 1 :: -1]))
-            den = 1.0 - float(np.dot(phi_prev[:k], r[:k]))
-            if abs(den) < 1e-15:
-                pacf[k:] = np.nan
-                break
-            phi_kk = num / den
-            pacf[k] = phi_kk
-            phi_new = phi_prev[:k] - phi_kk * phi_prev[k - 1 :: -1]
-            phi_prev[:k] = phi_new
-            phi_prev[k] = phi_kk
-    return (np.arange(1, eff_lag + 1, dtype=np.int64), pacf)
-
-
-def compute_acf_bartlett_bounds(r_pos: np.ndarray, n: int, ci_level: float = 0.95) -> np.ndarray:
-    """Exact Bartlett MA(k-1) half-widths matching R `plot.acf(ci.type='ma')`."""
-    r_arr = np.asarray(r_pos, dtype=np.float64)
-    if len(r_arr) == 0:
-        return np.array([], dtype=np.float64)
-    z = float(sp_stats.norm.ppf(0.5 + 0.5 * ci_level))
-    prec_sq = np.concatenate([[0.0], np.cumsum(r_arr[:-1] ** 2)])
-    return z * np.sqrt((1.0 + 2.0 * prec_sq) / float(n))
-
-
-# ── Shared Theme-Free Vega-Lite v6 Plot Builders ─────────────────────────────
+# ── Shared Theme-Free Vega-Lite v6 Plot Step Wrappers ────────────────────────
 
 
 def _semantic_axis_kwargs(meta: dict[str, Any] | None, title: str) -> tuple[dict[str, Any], str]:
@@ -851,29 +395,6 @@ def _tooltip_format_for_meta(meta: dict[str, Any] | None) -> str:
     return ".3f"
 
 
-def time_axis_encoding(
-    field: str,
-    title: str,
-    is_date: bool,
-    time_meta: dict[str, Any] | None = None,
-) -> tuple[alt.X, alt.Tooltip]:
-    """Return consistent `(alt.X, alt.Tooltip)` for temporal or numeric time axes."""
-    is_native_temporal = bool(
-        is_date and time_meta and jg.vl_type_for_column(time_meta) == "temporal"
-    )
-    if is_native_temporal:
-        return (
-            jg.temporal_x_encoding(field, title=title, meta=time_meta),
-            jg.temporal_tooltip(field, title=title, meta=time_meta),
-        )
-    if is_date:
-        return (alt.X(f"{field}:T", title=title), alt.Tooltip(f"{field}:T", title=title))
-    return (
-        alt.X(f"{field}:Q", title=title, scale=alt.Scale(zero=False)),
-        alt.Tooltip(f"{field}:Q", format=".3f", title=title),
-    )
-
-
 @jasp.step(cache="auto")
 def build_ts_plot_step(
     y_list: list[float],
@@ -891,127 +412,25 @@ def build_ts_plot_step(
 ) -> dict[str, Any]:
     """Build theme-free Vega-Lite v6 Time Series Plot with optional right marginal distribution."""
     y_arr = np.asarray(y_list, dtype=np.float64)
-    finite_mask = np.isfinite(y_arr)
-    if int(np.sum(finite_mask)) < 1:
+    if int(np.sum(np.isfinite(y_arr))) < 1:
         return {"error": f"No finite observations to plot for '{y_label}'."}
 
-    # Preserve NA gaps in line segments by emitting `None` for non-finite y values on lines,
-    # while emitting finite points with `_row_id` for brush/point selection.
-    line_rows: list[dict[str, Any]] = []
-    pt_rows: list[dict[str, Any]] = []
-    for idx, (tv, yv, rid) in enumerate(zip(t_list, y_list, base_rids)):
-        t_val: Any = jasp.epoch_to_iso_utc(tv) if is_date else float(tv)
-        if math.isfinite(yv):
-            line_rows.append({"step": idx, "t": t_val, "y": float(yv)})
-            pt_rows.append({"_row_id": int(rid), "step": idx, "t": t_val, "y": float(yv)})
-        else:
-            line_rows.append({"step": idx, "t": t_val, "y": None})
-
-    line_df = pl.DataFrame(line_rows, schema={"step": pl.Int64, "t": pl.String if is_date else pl.Float64, "y": pl.Float64})
-    pt_df = pl.DataFrame(pt_rows)
-
-    y_fin = y_arr[finite_mask]
-    y_lo, y_hi = float(np.min(y_fin)), float(np.max(y_fin))
-    y_pad = 0.05 * (y_hi - y_lo) if y_hi > y_lo else 1.0
-    y_domain = [y_lo - y_pad, y_hi + y_pad]
-    y_scale = alt.Scale(domain=y_domain, zero=False)
-
-    x_enc, x_tt = time_axis_encoding("t", x_label, is_date, time_meta)
-    y_ax_kw, y_eff_title = _semantic_axis_kwargs(dep_meta, y_label)
-    y_tt_fmt = _tooltip_format_for_meta(dep_meta)
-    y_enc = (
-        alt.Y("y:Q", title=y_eff_title, scale=y_scale, axis=alt.Axis(**y_ax_kw))
-        if y_ax_kw
-        else alt.Y("y:Q", title=y_eff_title, scale=y_scale)
+    chart = time_series_chart(
+        t_list,
+        y_list,
+        row_ids=base_rids,
+        is_date=is_date,
+        time_meta=time_meta,
+        y_meta=dep_meta,
+        x_label=x_label,
+        y_label=y_label,
+        plot_type=plot_type,
+        distribution=distribution,
+        selectable=True,
+        width=width,
+        height=height,
     )
-
-    main_layers: list[alt.Chart] = []
-    if plot_type in ("line", "both"):
-        main_layers.append(
-            alt.Chart(line_df)
-            .mark_line(strokeWidth=1.8, clip=True)
-            .encode(x=x_enc, y=y_enc, order=alt.Order("step:Q"))
-        )
-    if plot_type in ("points", "both"):
-        sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
-        tt = [
-            alt.Tooltip("_row_id:Q", title="Row"),
-            x_tt,
-            alt.Tooltip("y:Q", format=y_tt_fmt, title=y_eff_title),
-        ]
-        main_layers.append(
-            alt.Chart(pt_df)
-            .mark_circle(size=42, clip=True)
-            .encode(
-                x=x_enc,
-                y=y_enc,
-                opacity=alt.when(sel).then(alt.value(0.9)).otherwise(alt.value(0.25)),
-                tooltip=tt,
-            )
-            .add_params(sel)
-        )
-
-    main_w = width - 110 if distribution != "none" else width
-    main_chart = (
-        alt.layer(*main_layers).properties(width=main_w, height=height)
-        if len(main_layers) > 1
-        else main_layers[0].properties(width=main_w, height=height)
-    )
-
-    if distribution == "none" or len(y_fin) < 2:
-        return {"chart": main_chart, "width": width, "height": height}
-
-    right_w = 96
-    if distribution == "density" and float(np.ptp(y_fin)) > 0.0:
-        yg, dg, _ = fft_gaussian_kde(y_fin, n_grid=128)
-        dens_df = pl.DataFrame({"y": yg.tolist(), "d": dg.tolist()})
-        area = (
-            alt.Chart(dens_df)
-            .mark_area(orient="horizontal", opacity=0.35, clip=True)
-            .encode(
-                x=alt.X("d:Q", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False)),
-                y=alt.Y("y:Q", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False), scale=y_scale),
-            )
-        )
-        outline = (
-            alt.Chart(dens_df)
-            .mark_line(strokeWidth=1.5, clip=True)
-            .encode(
-                x=alt.X("d:Q", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False)),
-                y=alt.Y("y:Q", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False), scale=y_scale),
-                order=alt.Order("y:Q"),
-            )
-        )
-        right_panel = alt.layer(area, outline).properties(width=right_w, height=height)
-    else:
-        edges, _ = jg.histogram_bin_edges(y_fin, bin_width_type="sturges")
-        cnts, _ = np.histogram(y_fin, bins=edges)
-        hist_df = pl.DataFrame(
-            {
-                "b0": edges[:-1].tolist(),
-                "b1": edges[1:].tolist(),
-                "count": [int(c) for c in cnts.tolist()],
-            }
-        )
-        right_panel = (
-            alt.Chart(hist_df)
-            .mark_bar(opacity=0.65, clip=True)
-            .encode(
-                x=alt.X("count:Q", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False)),
-                y=alt.Y(
-                    "b0:Q",
-                    bin=alt.Bin(binned=True),
-                    title=None,
-                    axis=alt.Axis(labels=False, ticks=False, grid=False),
-                    scale=y_scale,
-                ),
-                y2="b1:Q",
-            )
-            .properties(width=right_w, height=height)
-        )
-
-    combined = alt.hconcat(main_chart, right_panel, spacing=6).resolve_scale(y="shared")
-    return {"chart": combined, "width": width, "height": height}
+    return {"chart": chart, "width": width, "height": height}
 
 
 @jasp.step(cache="auto")
@@ -1079,101 +498,18 @@ def build_acf_pacf_step(
             band_upper = se_pos.tolist()
             band_lower = (-se_pos).tolist()
 
-    stem_df = pl.DataFrame(
-        {
-            "lag": [int(lg) for lg in lags.tolist()],
-            "val": [float(v) for v in vals.tolist()],
-            "zero": [0.0] * len(lags),
-        }
+    chart = acf_pacf_chart(
+        lags,
+        vals,
+        ci_upper=band_upper if (show_ci and band_lags) else None,
+        ci_lower=band_lower if (show_ci and band_lags) else None,
+        ci_lags=band_lags if (show_ci and band_lags) else None,
+        y_title=kind,
+        show_ci=bool(show_ci and band_lags),
+        style="stem",
+        width=width,
+        height=height,
     )
-
-    x_min = float(min(lags)) - 0.4
-    x_max = float(max(lags)) + 0.4
-    all_y = list(vals.tolist()) + band_upper + band_lower + [0.0]
-    y_lo = min(-0.1, float(min(all_y)) - 0.05)
-    y_hi = max(0.1, float(max(all_y)) + 0.05)
-
-    int_ticks = [int(lg) for lg in lags.tolist()]
-    if len(int_ticks) > 15:
-        step = max(1, int(math.ceil(len(int_ticks) / 10.0)))
-        int_ticks = int_ticks[::step]
-
-    x_axis = alt.Axis(values=int_ticks, format="d", title="Lag")
-    x_scale = alt.Scale(domain=[x_min, x_max], zero=False)
-    y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
-
-    layers: list[alt.Chart] = []
-    if show_ci and band_lags:
-        if len(band_lags) == 1:
-            b_df = pl.DataFrame(
-                {
-                    "lag": [band_lags[0] - 0.35, band_lags[0] + 0.35],
-                    "lower": [band_lower[0], band_lower[0]],
-                    "upper": [band_upper[0], band_upper[0]],
-                }
-            )
-        else:
-            b_df = pl.DataFrame({"lag": band_lags, "lower": band_lower, "upper": band_upper})
-        layers.append(
-            alt.Chart(b_df)
-            .mark_area(opacity=0.18, clip=True)
-            .encode(
-                x=alt.X("lag:Q", axis=x_axis, scale=x_scale, title="Lag"),
-                y=alt.Y("lower:Q", scale=y_scale, title=kind),
-                y2="upper:Q",
-            )
-        )
-        layers.append(
-            alt.Chart(b_df)
-            .mark_line(strokeDash=[4, 3], strokeWidth=1.0, opacity=0.65, clip=True)
-            .encode(
-                x=alt.X("lag:Q", axis=x_axis, scale=x_scale, title="Lag"),
-                y=alt.Y("upper:Q", scale=y_scale, title=kind),
-            )
-        )
-        layers.append(
-            alt.Chart(b_df)
-            .mark_line(strokeDash=[4, 3], strokeWidth=1.0, opacity=0.65, clip=True)
-            .encode(
-                x=alt.X("lag:Q", axis=x_axis, scale=x_scale, title="Lag"),
-                y=alt.Y("lower:Q", scale=y_scale, title=kind),
-            )
-        )
-
-    zero_df = pl.DataFrame({"y0": [0.0]})
-    layers.append(
-        alt.Chart(zero_df)
-        .mark_rule(opacity=0.5, strokeWidth=1.0, clip=True)
-        .encode(y=alt.Y("y0:Q", scale=y_scale, title=kind))
-    )
-
-    layers.append(
-        alt.Chart(stem_df)
-        .mark_rule(strokeWidth=2.0, clip=True)
-        .encode(
-            x=alt.X("lag:Q", axis=x_axis, scale=x_scale, title="Lag"),
-            y=alt.Y("zero:Q", scale=y_scale, title=kind),
-            y2="val:Q",
-            tooltip=[
-                alt.Tooltip("lag:Q", format="d", title="Lag"),
-                alt.Tooltip("val:Q", format=".4f", title=kind),
-            ],
-        )
-    )
-    layers.append(
-        alt.Chart(stem_df)
-        .mark_circle(size=36, clip=True)
-        .encode(
-            x=alt.X("lag:Q", axis=x_axis, scale=x_scale, title="Lag"),
-            y=alt.Y("val:Q", scale=y_scale, title=kind),
-            tooltip=[
-                alt.Tooltip("lag:Q", format="d", title="Lag"),
-                alt.Tooltip("val:Q", format=".4f", title=kind),
-            ],
-        )
-    )
-
-    chart = alt.layer(*layers).properties(width=width, height=height)
     return {
         "chart": chart,
         "note": prep["note"],
@@ -1185,3 +521,26 @@ def build_acf_pacf_step(
         "width": width,
         "height": height,
     }
+
+
+__all__ = [
+    "_loess_1d",
+    "_loess_eval_weights",
+    "_semantic_axis_kwargs",
+    "_tooltip_format_for_meta",
+    "build_acf_pacf_step",
+    "build_ts_plot_step",
+    "complete_series",
+    "compute_acf_bartlett_bounds",
+    "compute_sample_acf",
+    "compute_sample_pacf",
+    "fft_gaussian_kde",
+    "fit_smoother_1d",
+    "prepare_time_series_step",
+    "safe_bw_nrd0",
+    "safe_corrcoef_pair",
+    "safe_mean",
+    "safe_std",
+    "safe_var",
+    "time_axis_encoding",
+]

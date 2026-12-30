@@ -27,7 +27,9 @@ from scipy import stats as sp_stats
 
 import jasp
 import jasp_graphs as jg
-import jaspbayes_rs as jb
+from jasp_bayes import import_jaspbayes
+
+jb = import_jaspbayes("ARIMA")
 
 from ._common import (
     build_acf_pacf_step,

@@ -5,16 +5,14 @@ from __future__ import annotations
 import math
 from typing import Any, Literal
 
-import altair as alt
 import numpy as np
-import polars as pl
 from pydantic import Field
 
 import jasp
+from jasp_graphs.timeseries import lag_plot_chart
 
 from ._common import (
     _semantic_axis_kwargs,
-    _tooltip_format_for_meta,
     build_acf_pacf_step,
     build_ts_plot_step,
     fit_smoother_1d,
@@ -157,88 +155,43 @@ def build_lag_plot_step(
                 "Please choose a smaller lag."
             )
         }
-    rows: list[dict[str, Any]] = []
+    x_vals: list[float] = []
+    y_vals: list[float] = []
+    rids: list[int] = []
     for i in range(lag, n):
         yt = y_list[i]
         ylag = y_list[i - lag]
         if math.isfinite(yt) and math.isfinite(ylag):
-            rows.append({"_row_id": int(base_rids[i]), "x": float(ylag), "y": float(yt)})
-    if len(rows) < 2:
+            x_vals.append(float(ylag))
+            y_vals.append(float(yt))
+            rids.append(int(base_rids[i]))
+    if len(x_vals) < 2:
         return {"error": f"Fewer than 2 complete lagged pairs available at lag {lag}."}
 
-    df = pl.DataFrame(rows)
-    x_arr = df.get_column("x").to_numpy()
-    y_arr = df.get_column("y").to_numpy()
-    lo = float(min(np.min(x_arr), np.min(y_arr)))
-    hi = float(max(np.max(x_arr), np.max(y_arr)))
-    pad = 0.05 * (hi - lo) if hi > lo else 1.0
-    dom = [lo - pad, hi + pad]
-
-    ax_kw, base_y_title = _semantic_axis_kwargs(dep_meta, y_label)
-    tt_fmt = _tooltip_format_for_meta(dep_meta)
-    x_title = f"{base_y_title} (t - {lag})"
-    y_title = f"{base_y_title} (t)"
-    x_scale = alt.Scale(domain=dom, zero=False)
-    y_scale = alt.Scale(domain=dom, zero=False)
-    x_enc = (
-        alt.X("x:Q", title=x_title, scale=x_scale, axis=alt.Axis(**ax_kw))
-        if ax_kw
-        else alt.X("x:Q", title=x_title, scale=x_scale)
-    )
-    y_enc = (
-        alt.Y("y:Q", title=y_title, scale=y_scale, axis=alt.Axis(**ax_kw))
-        if ax_kw
-        else alt.Y("y:Q", title=y_title, scale=y_scale)
-    )
-
-    sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
-    pts = (
-        alt.Chart(df)
-        .mark_circle(size=48, clip=True)
-        .encode(
-            x=x_enc,
-            y=y_enc,
-            opacity=alt.when(sel).then(alt.value(0.85)).otherwise(alt.value(0.25)),
-            tooltip=[
-                alt.Tooltip("_row_id:Q", title="Row"),
-                alt.Tooltip("x:Q", format=tt_fmt, title=x_title),
-                alt.Tooltip("y:Q", format=tt_fmt, title=y_title),
-            ],
-        )
-        .add_params(sel)
-    )
-
-    layers: list[alt.Chart] = [pts]
+    smoother_xy = None
     if add_regression:
         fit = fit_smoother_1d(
-            x_arr,
-            y_arr,
+            np.asarray(x_vals, dtype=np.float64),
+            np.asarray(y_vals, dtype=np.float64),
             method="lm" if regression_type == "linear" else "loess",
             ci_level=ci_level,
         )
         if fit is not None:
             xg, yh, clo, chi = fit
-            fit_df = pl.DataFrame({"x": xg.tolist(), "y": yh.tolist(), "lo": clo.tolist(), "hi": chi.tolist()})
-            if add_ci:
-                y_lo_enc = (
-                    alt.Y("lo:Q", title=y_title, scale=y_scale, axis=alt.Axis(**ax_kw))
-                    if ax_kw
-                    else alt.Y("lo:Q", title=y_title, scale=y_scale)
-                )
-                ribbon = (
-                    alt.Chart(fit_df)
-                    .mark_area(opacity=0.2, clip=True)
-                    .encode(x=x_enc, y=y_lo_enc, y2="hi:Q")
-                )
-                layers.insert(0, ribbon)
-            line = (
-                alt.Chart(fit_df)
-                .mark_line(strokeWidth=2.0, clip=True)
-                .encode(x=x_enc, y=y_enc)
-            )
-            layers.append(line)
+            smoother_xy = (xg, yh, clo, chi) if add_ci else (xg, yh)
 
-    chart = alt.layer(*layers).properties(width=width, height=height)
+    chart = lag_plot_chart(
+        x_vals,
+        y_vals,
+        lag=lag,
+        y_title=y_label,
+        smoother_xy=smoother_xy,
+        row_ids=rids,
+        selectable=True,
+        y_meta=dep_meta,
+        width=width,
+        height=height,
+    )
     return {"chart": chart, "width": width, "height": height}
 
 
