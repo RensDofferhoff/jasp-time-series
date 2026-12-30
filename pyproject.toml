@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jasp-time-series"
+version = "0.1.0"
+description = "Classical & Bayesian Time Series module for NEO JASP (Descriptives, Stationarity, ARIMA, Spectral Analysis, and Bayesian Structural Time Series powered by jasp-sdk, jasp-graphs, numpy/scipy/polars, and jaspbayes-rs)."
+requires-python = ">=3.12"
+dependencies = [
+    "jasp-bayes",
+    "jasp-graphs",
+    "jasp-sdk",
+    "jasp-stats",
+    "numpy>=2.0",
+    "polars>=1.15",
+    "scipy>=1.14",
+]
+
+[project.entry-points."jasp.modules"]
+jasp_time_series = "jasp_time_series:MODULE"
+
+[project.urls]
+Repository = "https://github.com/RensDofferhoff/jasp-time-series"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jasp_time_series"]

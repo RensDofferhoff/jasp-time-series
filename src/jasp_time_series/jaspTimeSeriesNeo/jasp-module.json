@@ -1,0 +1,22 @@
+{
+  "manifest_version": 1,
+  "name": "jaspTimeSeriesNeo",
+  "title": "Time Series (NEO)",
+  "version": "0.1.0",
+  "runtime": "python",
+  "package": "jasp_time_series",
+  "protocol_version": 1,
+  "ui_api": 1,
+  "author": "JASP Team",
+  "maintainer": "JASP Team <info@jasp-stats.org>",
+  "website": "https://jasp-stats.org",
+  "license": "GPL (>= 2)",
+  "description": "Classical & Bayesian Time Series analyses (Time Series Descriptives, Stationarity, ARIMA, Spectral Analysis, and Bayesian Gaussian State Space Models) powered by NEO Python SDK and jaspbayes-rs.",
+  "analyses": [
+    "DescriptivesTimeSeries",
+    "StationarityTimeSeries",
+    "ARIMATimeSeries",
+    "SpectralTimeSeries",
+    "bayesianStateSpace"
+  ]
+}
