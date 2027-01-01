@@ -24,6 +24,7 @@ import polars as pl
 from pydantic import Field, field_validator
 from scipy import linalg as sp_linalg
 from scipy import optimize as sp_opt
+from scipy import signal as sp_signal
 from scipy import stats as sp_stats
 
 import jasp
@@ -124,6 +125,15 @@ def _pacf_to_ar(pacf: np.ndarray) -> np.ndarray:
     k = len(pacf)
     if k == 0:
         return np.zeros(0, dtype=np.float64)
+    if k == 1:
+        return np.array([float(pacf[0])], dtype=np.float64)
+    if k == 2:
+        r0, r1 = float(pacf[0]), float(pacf[1])
+        return np.array([r0 * (1.0 - r1), r1], dtype=np.float64)
+    if k == 3:
+        r0, r1, r2 = float(pacf[0]), float(pacf[1]), float(pacf[2])
+        a0 = r0 * (1.0 - r1)
+        return np.array([a0 - r2 * r1, r1 - r2 * a0, r2], dtype=np.float64)
     a = np.zeros(k, dtype=np.float64)
     a[0] = pacf[0]
     for j in range(1, k):
@@ -198,6 +208,8 @@ def _expand_arma_polys(
     - `(1 + sum theta_tot[k-1] B^k) = (1 + sum ma B^i)(1 + sum sma B^{j*m})`
     """
     p, q, P, Q = len(ar), len(ma), len(sar), len(sma)
+    if P == 0 and Q == 0:
+        return ar, ma
     p_eff = p + P * m
     q_eff = q + Q * m
 
@@ -277,6 +289,37 @@ def _build_stationary_ghp(
         a00 = float(T[0, 0])
         denom = max(1e-12, 1.0 - a00 * a00)
         P0 = np.array([[1.0 / denom]], dtype=np.float64)
+    elif r == 2:
+        p0 = float(phi[0]) if p_eff > 0 else 0.0
+        p1 = float(phi[1]) if p_eff > 1 else 0.0
+        t0 = float(theta[0]) if q_eff > 0 else 0.0
+        om1 = 1.0 - p1
+        denom = (1.0 + p1) * (om1 * om1 - p0 * p0)
+        if abs(om1) > 1e-12 and denom > 1e-12:
+            v00 = (om1 * (1.0 + t0 * t0) + 2.0 * p0 * t0) / denom
+            v01 = (p0 * p1 * v00 + t0) / om1
+            v11 = p1 * p1 * v00 + t0 * t0
+            if math.isfinite(v00) and math.isfinite(v01) and math.isfinite(v11) and v00 > 0.0 and max(abs(v00), abs(v01), abs(v11)) <= 1e12:
+                P0 = np.array([[v00, v01], [v01, v11]], dtype=np.float64)
+            else:
+                P0 = np.eye(2, dtype=np.float64) * 10.0
+        else:
+            P0 = np.eye(2, dtype=np.float64) * 10.0
+    elif r <= 10:
+        try:
+            r2 = r * r
+            kron_mat = -(T[:, None, :, None] * T[None, :, None, :]).reshape(r2, r2)
+            kron_mat.flat[:: r2 + 1] += 1.0
+            P0 = np.linalg.solve(kron_mat, RQR.ravel()).reshape(r, r)
+            P0 = 0.5 * (P0 + P0.T)
+            if (
+                not math.isfinite(float(P0.sum()))
+                or float(P0[0, 0]) <= 0.0
+                or float(np.abs(P0).max()) > 1e12
+            ):
+                P0 = np.eye(r, dtype=np.float64) * 10.0
+        except Exception:
+            P0 = np.eye(r, dtype=np.float64) * 10.0
     else:
         try:
             with warnings.catch_warnings():
@@ -284,9 +327,9 @@ def _build_stationary_ghp(
                 P0 = sp_linalg.solve_discrete_lyapunov(T, RQR)
             P0 = 0.5 * (P0 + P0.T)
             if (
-                not bool(np.all(np.isfinite(P0)))
+                not math.isfinite(float(P0.sum()))
                 or float(P0[0, 0]) <= 0.0
-                or float(np.max(np.abs(P0))) > 1e12
+                or float(np.abs(P0).max()) > 1e12
             ):
                 P0 = np.eye(r, dtype=np.float64) * 10.0
         except Exception:
@@ -304,6 +347,12 @@ def _ghp_companion_filter_series(
     Because the GHP filter gains depend only on `(phi, theta)` and NOT on the data, filtering `w`
     and all columns of `X_diff` together gives exact standardized innovations `v_t / sqrt(f_t)` for
     exact profiled GLS regression estimation.
+
+    Once the Riccati covariance `P` converges to steady state (`steady == True`), the companion
+    state recursion `v_t = y_t - a_{t,0}`, `a_{t+1} = T a_t + K v_t` is algebraically identical
+    to a Direct Form II Transposed IIR filter `b = [1, -phi_0, ..., -phi_{r-1}]`,
+    `a = [1, K_0 - phi_0, ..., K_{r-1} - phi_{r-1}]` with initial state `zi = -a_t`, executed in
+    one C call via `scipy.signal.lfilter`.
     """
     n = len(series_list[0])
     n_ser = len(series_list)
@@ -314,66 +363,162 @@ def _ghp_companion_filter_series(
     if p_eff == 0 and q_eff == 0:
         return ([s.copy() for s in series_list], np.ones(n, dtype=np.float64))
 
-    r, T, R, P = _build_stationary_ghp(phi, theta)
+    r, _T, R, P = _build_stationary_ghp(phi, theta)
     phi_pad = np.zeros(r, dtype=np.float64)
     if p_eff > 0:
         phi_pad[:p_eff] = phi
+    phi_col = phi_pad[:, None]
+    phi_row = phi_pad[None, :]
     RQR = np.outer(R, R)
 
-    # State matrix A: shape (r, n_ser)
-    A = np.zeros((r, n_ser), dtype=np.float64)
-    Y = np.column_stack(series_list)  # shape (n, n_ser)
-    V = np.empty((n, n_ser), dtype=np.float64)
-    F = np.empty(n, dtype=np.float64)
-
-    steady = False
+    # Pre-allocate Riccati work buffers (avoids per-step np.outer heap allocations)
+    g = np.empty(r, dtype=np.float64)
     K = np.zeros(r, dtype=np.float64)
-    f_val = 1.0
+    P_upd = np.empty((r, r), dtype=np.float64)
+    TP = np.empty((r, r), dtype=np.float64)
+    P_next = np.empty((r, r), dtype=np.float64)
+    P_diff = np.empty((r, r), dtype=np.float64)
+    F = np.empty(n, dtype=np.float64)
+    rm1 = r - 1
+    steady_start = r + 4
 
-    for t in range(n):
-        v_t = Y[t] - A[0]
-        V[t] = v_t
-        if not steady:
+    if n_ser == 1:
+        y_1d = np.asarray(series_list[0], dtype=np.float64)
+        V_1d = np.empty(n, dtype=np.float64)
+        a = np.zeros(r, dtype=np.float64)
+        a_next = np.empty(r, dtype=np.float64)
+        tmp_a = np.empty(r, dtype=np.float64)
+
+        for t in range(n):
+            a0 = float(a[0])
+            v_t = float(y_1d[t]) - a0
+            V_1d[t] = v_t
             p00 = float(P[0, 0])
             if not math.isfinite(p00) or p00 <= 1e-12 or p00 > 1e12:
-                return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
-            f_val = p00
-            F[t] = f_val
-            # g = P[:, 0] / f_val; K = T @ g
-            g = P[:, 0] / f_val
-            K = np.empty(r, dtype=np.float64)
-            K[: r - 1] = phi_pad[: r - 1] * g[0] + g[1:]
-            K[r - 1] = phi_pad[r - 1] * g[0]
-            # P_upd = P - outer(P[:, 0], g); P_next = T @ P_upd @ T.T + RQR
-            P_upd = P - np.outer(P[:, 0], g)
-            # Exploit T structure: T @ M has row i = phi_pad[i]*M[0,:] + M[i+1,:] (with M[r,:]=0)
-            TP = np.outer(phi_pad, P_upd[0])
+                return ([np.full(n, np.nan, dtype=np.float64)], np.full(n, np.nan, dtype=np.float64))
+            F[t] = p00
+
+            p_col0 = P[:, 0]
+            np.multiply(p_col0, 1.0 / p00, out=g)
+            g0 = float(g[0])
+            if r > 1:
+                np.multiply(phi_pad[:-1], g0, out=K[:-1])
+                K[:-1] += g[1:]
+            K[rm1] = phi_pad[rm1] * g0
+
+            # P_upd = P - outer(p_col0, g)
+            np.multiply(p_col0[:, None], g[None, :], out=P_upd)
+            np.subtract(P, P_upd, out=P_upd)
+            # TP = T @ P_upd
+            np.multiply(phi_col, P_upd[0:1, :], out=TP)
             if r > 1:
                 TP[:-1] += P_upd[1:]
-            P_next = np.outer(TP[:, 0], phi_pad) + RQR
+            # P_next = TP @ T.T + RQR
+            np.multiply(TP[:, 0:1], phi_row, out=P_next)
             if r > 1:
                 P_next[:, :-1] += TP[:, 1:]
-            P_next = 0.5 * (P_next + P_next.T)
-            if not bool(np.all(np.isfinite(P_next))) or float(np.max(np.abs(P_next))) > 1e12:
-                return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
-            if t >= r + 4 and abs(f_val - 1.0) < 1e-11 and float(np.max(np.abs(P_next - P))) < 1e-11:
-                p_next00 = float(P_next[0, 0])
-                if math.isfinite(p_next00) and p_next00 > 1e-12:
-                    steady = True
-                    f_val = p_next00
-            P = P_next
-        else:
-            F[t] = f_val
+            P_next += RQR
+            # Safe non-aliased symmetrization using P_upd as scratch
+            np.add(P_next, P_next.T, out=P_upd)
+            np.multiply(P_upd, 0.5, out=P_next)
 
-        # State prediction: A_next = T @ A + outer(K, v_t)
-        a0 = A[0].copy()
-        A_next = np.outer(phi_pad, a0) + np.outer(K, v_t)
+            # State prediction: a_next = T @ a + K * v_t
+            np.multiply(phi_pad, a0, out=a_next)
+            np.multiply(K, v_t, out=tmp_a)
+            a_next += tmp_a
+            if r > 1:
+                a_next[:-1] += a[1:]
+            a, a_next = a_next, a
+
+            if t >= steady_start and abs(p00 - 1.0) < 1e-11:
+                np.subtract(P_next, P, out=P_diff)
+                if float(np.abs(P_diff).max()) < 1e-11:
+                    p_next00 = float(P_next[0, 0])
+                    if math.isfinite(p_next00) and p_next00 > 1e-12:
+                        if t + 1 < n:
+                            F[t + 1 :] = p_next00
+                            b_iir = np.empty(r + 1, dtype=np.float64)
+                            b_iir[0] = 1.0
+                            b_iir[1:] = -phi_pad
+                            a_iir = np.empty(r + 1, dtype=np.float64)
+                            a_iir[0] = 1.0
+                            np.subtract(K, phi_pad, out=a_iir[1:])
+                            v_tail, zf = sp_signal.lfilter(b_iir, a_iir, y_1d[t + 1 :], zi=-a)
+                            if not math.isfinite(float(v_tail.sum())) or not math.isfinite(float(zf.sum())):
+                                return ([np.full(n, np.nan, dtype=np.float64)], np.full(n, np.nan, dtype=np.float64))
+                            V_1d[t + 1 :] = v_tail
+                        break
+            P, P_next = P_next, P
+
+        if not math.isfinite(float(V_1d.sum())) or not math.isfinite(float(P.sum())) or float(np.abs(P).max()) > 1e12:
+            return ([np.full(n, np.nan, dtype=np.float64)], np.full(n, np.nan, dtype=np.float64))
+        return ([V_1d], F)
+
+    # Multi-series path (w + X_diff columns simultaneously)
+    Y = np.column_stack(series_list)
+    V = np.empty((n, n_ser), dtype=np.float64)
+    A = np.zeros((r, n_ser), dtype=np.float64)
+    A_next = np.empty((r, n_ser), dtype=np.float64)
+    tmp_A = np.empty((r, n_ser), dtype=np.float64)
+    v_t_buf = np.empty(n_ser, dtype=np.float64)
+
+    for t in range(n):
+        np.subtract(Y[t], A[0], out=v_t_buf)
+        V[t] = v_t_buf
+        p00 = float(P[0, 0])
+        if not math.isfinite(p00) or p00 <= 1e-12 or p00 > 1e12:
+            return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
+        F[t] = p00
+
+        p_col0 = P[:, 0]
+        np.multiply(p_col0, 1.0 / p00, out=g)
+        g0 = float(g[0])
+        if r > 1:
+            np.multiply(phi_pad[:-1], g0, out=K[:-1])
+            K[:-1] += g[1:]
+        K[rm1] = phi_pad[rm1] * g0
+
+        np.multiply(p_col0[:, None], g[None, :], out=P_upd)
+        np.subtract(P, P_upd, out=P_upd)
+        np.multiply(phi_col, P_upd[0:1, :], out=TP)
+        if r > 1:
+            TP[:-1] += P_upd[1:]
+        np.multiply(TP[:, 0:1], phi_row, out=P_next)
+        if r > 1:
+            P_next[:, :-1] += TP[:, 1:]
+        P_next += RQR
+        np.add(P_next, P_next.T, out=P_upd)
+        np.multiply(P_upd, 0.5, out=P_next)
+
+        np.multiply(phi_col, A[0:1, :], out=A_next)
+        np.multiply(K[:, None], v_t_buf[None, :], out=tmp_A)
+        A_next += tmp_A
         if r > 1:
             A_next[:-1] += A[1:]
-        if not bool(np.all(np.isfinite(A_next))):
-            return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
-        A = A_next
+        A, A_next = A_next, A
 
+        if t >= steady_start and abs(p00 - 1.0) < 1e-11:
+            np.subtract(P_next, P, out=P_diff)
+            if float(np.abs(P_diff).max()) < 1e-11:
+                p_next00 = float(P_next[0, 0])
+                if math.isfinite(p_next00) and p_next00 > 1e-12:
+                    if t + 1 < n:
+                        F[t + 1 :] = p_next00
+                        b_iir = np.empty(r + 1, dtype=np.float64)
+                        b_iir[0] = 1.0
+                        b_iir[1:] = -phi_pad
+                        a_iir = np.empty(r + 1, dtype=np.float64)
+                        a_iir[0] = 1.0
+                        np.subtract(K, phi_pad, out=a_iir[1:])
+                        v_tail, zf = sp_signal.lfilter(b_iir, a_iir, Y[t + 1 :], axis=0, zi=-A)
+                        if not math.isfinite(float(v_tail.sum())) or not math.isfinite(float(zf.sum())):
+                            return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
+                        V[t + 1 :] = v_tail
+                    break
+        P, P_next = P_next, P
+
+    if not math.isfinite(float(V.sum())) or not math.isfinite(float(P.sum())) or float(np.abs(P).max()) > 1e12:
+        return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
     return ([V[:, j] for j in range(n_ser)], F)
 
 
@@ -388,29 +533,45 @@ def _build_augmented_ghp_ssm(
 ) -> tuple[int, list[float], list[float], list[float], list[float], list[float]]:
     """Build full augmented GHP SSM matrices for `jaspbayes_rs.bsts_kalman_filter` (handles NAs & forecasting)."""
     r, T_arma, R_arma, P0_arma = _build_stationary_ghp(phi, theta)
+    if d == 0 and D == 0:
+        z_vec = [0.0] * r
+        z_vec[0] = 1.0
+        a0 = [0.0] * r
+        rqr = np.outer(R_arma, R_arma)
+        if sigma2 != 1.0:
+            rqr = sigma2 * rqr
+            p0_arr = sigma2 * P0_arma
+        else:
+            p0_arr = P0_arma
+        return (
+            r,
+            a0,
+            p0_arr.ravel().tolist(),
+            z_vec,
+            T_arma.ravel().tolist(),
+            rqr.ravel().tolist(),
+        )
+
     delta = _diff_poly_coeffs(d, D, m)
     nd = len(delta)
     dim = r + nd
 
     Z = np.zeros(dim, dtype=np.float64)
     Z[0] = 1.0
-    if nd > 0:
-        Z[r:] = delta
+    Z[r:] = delta
 
     T = np.zeros((dim, dim), dtype=np.float64)
     T[:r, :r] = T_arma
-    if nd > 0:
-        T[r, :] = Z
-        if nd > 1:
-            T[r + 1 :, r : dim - 1] = np.eye(nd - 1, dtype=np.float64)
+    T[r, :] = Z
+    if nd > 1:
+        T[r + 1 :, r : dim - 1] = np.eye(nd - 1, dtype=np.float64)
 
     RQR = np.zeros((dim, dim), dtype=np.float64)
     RQR[:r, :r] = sigma2 * np.outer(R_arma, R_arma)
 
     P0 = np.zeros((dim, dim), dtype=np.float64)
     P0[:r, :r] = sigma2 * P0_arma
-    if nd > 0:
-        P0[r:, r:] = sigma2 * kappa * np.eye(nd, dtype=np.float64)
+    P0[r:, r:] = sigma2 * kappa * np.eye(nd, dtype=np.float64)
 
     a0 = [0.0] * dim
     return (
@@ -438,6 +599,9 @@ def _eval_loglik_and_beta(
     w_diff: np.ndarray | None = None,
     X_diff: np.ndarray | None = None,
     beta_fixed: np.ndarray | None = None,
+    _obs_mask: np.ndarray | None = None,
+    _y_opt: list[float | None] | None = None,
+    _x_opts: list[list[float | None]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate exact Gaussian ARIMA log-likelihood (profiling out `sigma2` and optionally `beta`)."""
     phi, theta = _expand_arma_polys(ar, ma, sar, sma, m)
@@ -449,7 +613,7 @@ def _eval_loglik_and_beta(
         if beta_fixed is not None and X_diff is not None and X_diff.shape[1] > 0:
             resid_w = w_diff - X_diff @ beta_fixed
             v_list, F = _ghp_companion_filter_series([resid_w], phi, theta)
-            if not bool(np.all(np.isfinite(F))) or float(np.min(F)) <= 0.0:
+            if not math.isfinite(float(F.sum())) or float(F.min()) <= 0.0:
                 return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": beta_fixed.copy(), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
             v = v_list[0]
             beta_hat = beta_fixed.copy()
@@ -457,24 +621,33 @@ def _eval_loglik_and_beta(
             k_reg = X_diff.shape[1]
             series_in = [w_diff] + [X_diff[:, j] for j in range(k_reg)]
             v_list, F = _ghp_companion_filter_series(series_in, phi, theta)
-            if not bool(np.all(np.isfinite(F))) or float(np.min(F)) <= 0.0:
+            if not math.isfinite(float(F.sum())) or float(F.min()) <= 0.0:
                 return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": np.zeros(k_reg, dtype=np.float64), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
             inv_sf = 1.0 / np.sqrt(F)
             yw = v_list[0] * inv_sf
-            Xw = np.column_stack([v_list[j + 1] * inv_sf for j in range(k_reg)])
-            if not bool(np.all(np.isfinite(yw))) or not bool(np.all(np.isfinite(Xw))):
-                return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": np.zeros(k_reg, dtype=np.float64), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
-            beta_hat, *_ = np.linalg.lstsq(Xw, yw, rcond=None)
-            v = v_list[0] - sum(float(beta_hat[j]) * v_list[j + 1] for j in range(k_reg))
+            if k_reg == 1:
+                xw0 = v_list[1] * inv_sf
+                if not math.isfinite(float(yw.sum())) or not math.isfinite(float(xw0.sum())):
+                    return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": np.zeros(1, dtype=np.float64), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
+                denom = float(np.dot(xw0, xw0))
+                b0 = float(np.dot(xw0, yw)) / denom if denom > 0.0 else 0.0
+                beta_hat = np.array([b0], dtype=np.float64)
+                v = v_list[0] - b0 * v_list[1]
+            else:
+                Xw = np.column_stack([v_list[j + 1] * inv_sf for j in range(k_reg)])
+                if not math.isfinite(float(yw.sum())) or not math.isfinite(float(Xw.sum())):
+                    return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": np.zeros(k_reg, dtype=np.float64), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
+                beta_hat, *_ = np.linalg.lstsq(Xw, yw, rcond=None)
+                v = v_list[0] - sum(float(beta_hat[j]) * v_list[j + 1] for j in range(k_reg))
         else:
             v_list, F = _ghp_companion_filter_series([w_diff], phi, theta)
-            if not bool(np.all(np.isfinite(F))) or float(np.min(F)) <= 0.0:
+            if not math.isfinite(float(F.sum())) or float(F.min()) <= 0.0:
                 return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": np.zeros(0, dtype=np.float64), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
             v = v_list[0]
             beta_hat = np.zeros(0, dtype=np.float64)
 
         e = v / np.sqrt(F)
-        if not bool(np.all(np.isfinite(e))):
+        if not math.isfinite(float(e.sum())):
             return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": beta_hat, "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
         ss = float(np.dot(e, e))
         if not math.isfinite(ss) or ss < 0.0:
@@ -495,39 +668,53 @@ def _eval_loglik_and_beta(
 
     # Missing-value path: exact augmented GHP Kalman filter in Rust (`jaspbayes_rs.bsts_kalman_filter`)
     dim, a0, p0_flat, z_vec, t_flat, rqr_flat = _build_augmented_ghp_ssm(phi, theta, d, D, m, sigma2=1.0)
-    obs_mask = np.isfinite(y)
+    obs_mask = _obs_mask if _obs_mask is not None else np.isfinite(y)
+    obs_mask_list = None if (_y_opt is not None and (_x_opts is not None or X is None)) else obs_mask.tolist()
 
     if X is not None and X.shape[1] > 0:
         k_reg = X.shape[1]
         if beta_fixed is not None:
             beta_hat = beta_fixed.copy()
+            y_adj = y - X @ beta_hat
+            oml = obs_mask.tolist() if obs_mask_list is None else obs_mask_list
+            y_adj_opt = [None if not ok else float(val) for val, ok in zip(y_adj.tolist(), oml)]
+            kf = jb.bsts_kalman_filter(y_adj_opt, dim, 0.0, a0, p0_flat, z_vec, t_flat, rqr_flat)
+            v_all = np.asarray(kf["one_step_errors"], dtype=np.float64)
+            F_all = np.asarray(kf["innovation_variances"], dtype=np.float64)
         else:
-            # Linear Kalman GLS on observed rows (filter y and each X column with same missing mask)
-            y_opt = [None if not ok else float(val) for val, ok in zip(y.tolist(), obs_mask.tolist())]
+            # Linear Kalman GLS on observed rows (filter y and each X column with same missing mask);
+            # linearity of the Kalman filter gives v_all = vy_all - sum_j beta_j * vx_j without a 3rd call.
+            y_opt = _y_opt if _y_opt is not None else [None if not ok else float(val) for val, ok in zip(y.tolist(), obs_mask_list)]
             kf_y = jb.bsts_kalman_filter(y_opt, dim, 0.0, a0, p0_flat, z_vec, t_flat, rqr_flat)
             F_all = np.asarray(kf_y["innovation_variances"], dtype=np.float64)
             vy_all = np.asarray(kf_y["one_step_errors"], dtype=np.float64)
             vx_cols = []
             for j in range(k_reg):
-                xj_opt = [None if not ok else float(val) for val, ok in zip(X[:, j].tolist(), obs_mask.tolist())]
+                xj_opt = _x_opts[j] if _x_opts is not None else [None if not ok else float(val) for val, ok in zip(X[:, j].tolist(), obs_mask_list)]
                 kf_x = jb.bsts_kalman_filter(xj_opt, dim, 0.0, a0, p0_flat, z_vec, t_flat, rqr_flat)
                 vx_cols.append(np.asarray(kf_x["one_step_errors"], dtype=np.float64))
-            use = obs_mask.copy()
-            use[:nd] = False
-            use &= np.isfinite(F_all) & (F_all > 1e-14)
-            inv_sf = 1.0 / np.sqrt(F_all[use])
-            yw = vy_all[use] * inv_sf
-            Xw = np.column_stack([vx[use] * inv_sf for vx in vx_cols])
-            beta_hat, *_ = np.linalg.lstsq(Xw, yw, rcond=None)
-        y_adj = y - X @ beta_hat
+            use_gls = obs_mask.copy()
+            if nd > 0:
+                use_gls[:nd] = False
+            use_gls &= np.isfinite(F_all) & (F_all > 1e-14)
+            inv_sf = 1.0 / np.sqrt(F_all[use_gls])
+            yw = vy_all[use_gls] * inv_sf
+            if k_reg == 1:
+                xw0 = vx_cols[0][use_gls] * inv_sf
+                denom = float(np.dot(xw0, xw0))
+                b0 = float(np.dot(xw0, yw)) / denom if denom > 0.0 else 0.0
+                beta_hat = np.array([b0], dtype=np.float64)
+                v_all = vy_all - b0 * vx_cols[0]
+            else:
+                Xw = np.column_stack([vx[use_gls] * inv_sf for vx in vx_cols])
+                beta_hat, *_ = np.linalg.lstsq(Xw, yw, rcond=None)
+                v_all = vy_all - sum(float(beta_hat[j]) * vx_cols[j] for j in range(k_reg))
     else:
         beta_hat = np.zeros(0, dtype=np.float64)
-        y_adj = y
-
-    y_adj_opt = [None if not ok else float(val) for val, ok in zip(y_adj.tolist(), obs_mask.tolist())]
-    kf = jb.bsts_kalman_filter(y_adj_opt, dim, 0.0, a0, p0_flat, z_vec, t_flat, rqr_flat)
-    v_all = np.asarray(kf["one_step_errors"], dtype=np.float64)
-    F_all = np.asarray(kf["innovation_variances"], dtype=np.float64)
+        y_opt = _y_opt if _y_opt is not None else [None if not ok else float(val) for val, ok in zip(y.tolist(), obs_mask_list)]
+        kf = jb.bsts_kalman_filter(y_opt, dim, 0.0, a0, p0_flat, z_vec, t_flat, rqr_flat)
+        v_all = np.asarray(kf["one_step_errors"], dtype=np.float64)
+        F_all = np.asarray(kf["innovation_variances"], dtype=np.float64)
 
     use = obs_mask.copy()
     use[:nd] = False
@@ -590,17 +777,25 @@ def _css_objective(
     n = len(z)
     p_eff = len(phi)
     q_eff = len(theta)
-    e = np.zeros(n, dtype=np.float64)
     start = p_eff
-    for t in range(start, n):
-        val = z[t]
-        for i in range(p_eff):
-            val -= phi[i] * z[t - 1 - i]
-        for j in range(min(q_eff, t)):
-            val -= theta[j] * e[t - 1 - j]
-        e[t] = val
+    # Exact CSS recursion: e[t] = z[t] - sum_{i=1}^{p} phi_i z[t-i] - sum_{j=1}^{q} theta_j e[t-j]
+    # for t >= start (with e[0:start] = 0), evaluated via C `scipy.signal.lfilter`
+    if p_eff > 0:
+        ar_b = np.empty(p_eff + 1, dtype=np.float64)
+        ar_b[0] = 1.0
+        ar_b[1:] = -phi
+        rhs = sp_signal.lfilter(ar_b, [1.0], z)[start:]
+    else:
+        rhs = z[start:]
+    if q_eff > 0:
+        ma_a = np.empty(q_eff + 1, dtype=np.float64)
+        ma_a[0] = 1.0
+        ma_a[1:] = theta
+        e_tail = sp_signal.lfilter([1.0], ma_a, rhs)
+    else:
+        e_tail = rhs
     n_eff = max(1, n - start)
-    ss = float(np.dot(e[start:], e[start:]))
+    ss = float(np.dot(e_tail, e_tail))
     if not math.isfinite(ss) or ss <= 0.0:
         return 1e12
     return 0.5 * math.log(ss / float(n_eff))
@@ -702,6 +897,7 @@ def fit_sarimax(
     include_constant: bool = True,
     compute_hessian: bool = True,
     _min_root_for_hessian: float | None = None,
+    _max_ic_for_hessian: tuple[str, float] | None = None,
 ) -> dict[str, Any]:
     """Fit exact Gaussian MLE SARIMAX(p, d, q)(P, D, Q)[m] matching `forecast::Arima`."""
     p, d, q = order
@@ -760,6 +956,24 @@ def fit_sarimax(
 
     w_diff = _apply_differencing(y_work, d, D, m) if not has_missing else None
     X_diff = _apply_differencing(X_work, d, D, m) if (not has_missing and X_work is not None) else None
+    # Precompute missing-value observation lists once outside BFGS & Hessian loops
+    obs_mask_work = np.isfinite(y_work) if has_missing else None
+    if has_missing and obs_mask_work is not None:
+        oml = obs_mask_work.tolist()
+        y_opt_work: list[float | None] | None = [
+            None if not ok else float(val) for val, ok in zip(y_work.tolist(), oml)
+        ]
+        x_opts_work: list[list[float | None]] | None = (
+            [
+                [None if not ok else float(val) for val, ok in zip(X_work[:, j].tolist(), oml)]
+                for j in range(k_reg)
+            ]
+            if (X_work is not None and k_reg > 0)
+            else None
+        )
+    else:
+        y_opt_work = None
+        x_opts_work = None
 
     n_arma = p + q + P + Q
 
@@ -771,6 +985,7 @@ def fit_sarimax(
         sma = np.zeros(0, dtype=np.float64)
     else:
         u0 = np.zeros(n_arma, dtype=np.float64)
+        u_bounds = [(-5.0, 5.0)] * n_arma
         # Fast CSS warm start on complete differenced series
         if not has_missing and w_diff is not None and len(w_diff) > (p + P * m + 4):
             try:
@@ -778,8 +993,9 @@ def fit_sarimax(
                     _css_objective,
                     u0,
                     args=(w_diff, X_diff, p, q, P, Q, m),
-                    method="BFGS",
-                    options={"maxiter": 60, "gtol": 1e-4},
+                    method="L-BFGS-B",
+                    bounds=u_bounds,
+                    options={"maxiter": 60, "ftol": 1e-10, "gtol": 1e-4},
                 )
                 if math.isfinite(float(res_css.fun)) and bool(np.all(np.isfinite(res_css.x))):
                     u0 = np.clip(res_css.x, -4.0, 4.0)
@@ -794,24 +1010,50 @@ def fit_sarimax(
             ev = _eval_loglik_and_beta(
                 y_work, X_work, ar_c, ma_c, sar_c, sma_c, d, D, m,
                 has_missing=has_missing, w_diff=w_diff, X_diff=X_diff,
+                _obs_mask=obs_mask_work, _y_opt=y_opt_work, _x_opts=x_opts_work,
             )
             ll = ev["loglik"]
             return -ll if math.isfinite(ll) else 1e12
 
         best_u = u0.copy()
         best_val = _neg_ll_u(best_u)
-        starts = [u0] if bool(np.allclose(u0, 0.0)) else [u0, np.zeros(n_arma, dtype=np.float64)]
-        for start in starts:
+        need_zero_fallback = not has_missing
+        try:
+            res_ml = sp_opt.minimize(
+                _neg_ll_u,
+                u0,
+                method="L-BFGS-B",
+                bounds=u_bounds,
+                options={"maxiter": 120, "ftol": 1e-12, "gtol": 1e-6},
+            )
+            if float(res_ml.fun) < best_val and bool(np.all(np.isfinite(res_ml.x))):
+                best_val = float(res_ml.fun)
+                best_u = res_ml.x.copy()
+                if res_ml.success:
+                    r_chk = _arma_min_root(
+                        _unconstrained_to_ar(best_u[:p]),
+                        _unconstrained_to_ma(best_u[p : p + q]),
+                        _unconstrained_to_ar(best_u[p + q : p + q + P]),
+                        _unconstrained_to_ma(best_u[p + q + P : p + q + P + Q]),
+                        m,
+                    )
+                    if r_chk >= _AUTO_ARIMA_MIN_ROOT:
+                        need_zero_fallback = False
+        except Exception:
+            pass
+
+        if need_zero_fallback and not bool(np.allclose(u0, 0.0)):
             try:
-                res_ml = sp_opt.minimize(
+                res_ml2 = sp_opt.minimize(
                     _neg_ll_u,
-                    start,
-                    method="BFGS",
-                    options={"maxiter": 150, "gtol": 1e-6},
+                    np.zeros(n_arma, dtype=np.float64),
+                    method="L-BFGS-B",
+                    bounds=u_bounds,
+                    options={"maxiter": 120, "ftol": 1e-12, "gtol": 1e-6},
                 )
-                if float(res_ml.fun) < best_val and bool(np.all(np.isfinite(res_ml.x))):
-                    best_val = float(res_ml.fun)
-                    best_u = res_ml.x.copy()
+                if float(res_ml2.fun) < best_val and bool(np.all(np.isfinite(res_ml2.x))):
+                    best_val = float(res_ml2.fun)
+                    best_u = res_ml2.x.copy()
             except Exception:
                 pass
 
@@ -823,6 +1065,7 @@ def fit_sarimax(
     ev_final = _eval_loglik_and_beta(
         y_work, X_work, ar, ma, sar, sma, d, D, m,
         has_missing=has_missing, w_diff=w_diff, X_diff=X_diff,
+        _obs_mask=obs_mask_work, _y_opt=y_opt_work, _x_opts=x_opts_work,
     )
     ll = float(ev_final["loglik"])
     if not math.isfinite(ll):
@@ -879,9 +1122,15 @@ def fit_sarimax(
     # Numerical Hessian covariance matrix of `(ar, ma, sar, sma, beta)` at MLE (exact R stats::arima)
     se = np.full(n_coef, math.nan, dtype=np.float64)
     hessian_ok = n_coef == 0
+    ic_vals = {"aic": aic, "aicc": aicc, "bic": bic}
+    ic_better = (
+        _max_ic_for_hessian is None
+        or ic_vals[_max_ic_for_hessian[0]] < _max_ic_for_hessian[1]
+    )
     should_compute_hessian = (
         compute_hessian
         and n_coef > 0
+        and ic_better
         and (_min_root_for_hessian is None or min_root >= _min_root_for_hessian)
     )
     if should_compute_hessian:
@@ -900,6 +1149,7 @@ def fit_sarimax(
                 y_work, X_work, ar_c, ma_c, sar_c, sma_c, d, D, m,
                 has_missing=has_missing, w_diff=w_diff, X_diff=X_diff,
                 beta_fixed=beta_c,
+                _obs_mask=obs_mask_work, _y_opt=y_opt_work, _x_opts=x_opts_work,
             )
             return -float(ev["loglik"])
 
@@ -1260,6 +1510,7 @@ def auto_fit_sarimax(
     can_const = bool(allow_constant and (d + D) <= 1)
 
     visited: dict[tuple[int, int, int, int, bool], dict[str, Any] | None] = {}
+    best_ic_ref = [math.inf]
 
     def _try_model(p_: int, q_: int, P_: int, Q_: int, c_: bool) -> dict[str, Any] | None:
         jasp.check_cancelled()
@@ -1283,12 +1534,15 @@ def auto_fit_sarimax(
                 include_constant=c_eff,
                 compute_hessian=True,
                 _min_root_for_hessian=_AUTO_ARIMA_MIN_ROOT,
+                _max_ic_for_hessian=(ic, best_ic_ref[0]),
             )
             if not _is_valid_auto_arima_fit(fit, ic):
                 fit = None
         except Exception:
             fit = None
         visited[key] = fit
+        if fit is not None and float(fit[ic]) < best_ic_ref[0]:
+            best_ic_ref[0] = float(fit[ic])
         return fit
 
     # Canonical Hyndman–Khandakar initial candidate set

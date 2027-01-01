@@ -99,16 +99,24 @@ Using the R `stats::arima` sign convention, $\mathrm{SARIMAX}(p, d, q)(P, D, Q)_
 
 When `intercept = True`, $X_t$ automatically includes an intercept column (`1`) if $d + D = 0$, a linear drift column ($t = 1, \dots, n_{\mathrm{work}}$) if $d + D = 1$, and neither if $d + D \ge 2$, followed by any assigned `covariates`. Stationarity of AR/SAR and invertibility of MA/SMA are strictly enforced during BFGS optimization via the Jones (1980) / Monahan (1984) unconstrained $\to$ `cap * tanh(u)` (`cap = 0.9999` AR, `0.99999` MA) $\to$ Levinson–Durbin bijection (`_pacf_to_ar`).
 
-#### Exact State-Space Kalman Likelihood & Profiled GLS (`_eval_loglik_and_beta`)
+#### Exact State-Space Kalman Likelihood, Steady-State IIR Filter & Profiled GLS (`_eval_loglik_and_beta`)
 
-The ARMA dynamics are cast in Gardner–Harvey–Phillips (GHP) companion state-space form of dimension $r = \max(1, p + Pm, q + Qm + 1)$ with stationary initial covariance $P_0$ solving the discrete Lyapunov equation $P_0 = T P_0 T^\top + R R^\top$ (`_build_stationary_ghp`):
+The ARMA dynamics are cast in Gardner–Harvey–Phillips (GHP) companion state-space form of dimension $r = \max(1, p + Pm, q + Qm + 1)$ with transition matrix $T$ (first column $\phi_{\mathrm{pad}}$, superdiagonal $1$) and stationary initial covariance $P_0$ solving the discrete Lyapunov equation $P_0 = T P_0 T^\top + R R^\top$ (`_build_stationary_ghp`, solved in closed form for $r \le 2$, via $(I - T \otimes T) \mathrm{vec}(P_0) = \mathrm{vec}(R R^\top)$ for $3 \le r \le 10$, and via Bartels–Stewart Schur decomposition for $r > 10$):
 
-- **Complete series:** `_ghp_companion_filter_series` simultaneously filters the differenced series $w = \Delta^d \Delta_m^D y$ and every differenced regressor column in $O(n r^2)$ with steady-state detection, profiling $\hat{\beta}$ via exact GLS on standardized innovations $v_t / \sqrt{F_t}$ and profiling $\hat{\sigma}_{\mathrm{ML}}^2 = n^{\star -1}\sum v_t^2 / F_t$. Optimization warm-starts from BFGS Conditional Sum of Squares (`_css_objective`) and also tries the zero vector, keeping the highest exact Gaussian log-likelihood:
+- **Complete series:** `_ghp_companion_filter_series` simultaneously filters the differenced series $w = \Delta^d \Delta_m^D y$ and every differenced regressor column in $O(n r^2)$ using pre-allocated in-place Riccati work buffers (with a dedicated 1D fast path when filtering a single series). Once the Riccati covariance converges to steady state ($t \ge r + 4$, $|F_t - 1| < 10^{-11}$, and $\max |P_{t+1} - P_t| < 10^{-11}$), $F_t$ and the Kalman gain $K$ are constant, and the companion state recursion $v_t = y_t - a_{t, 0}$, $a_{t+1} = T a_t + K v_t$ is algebraically identical to a Direct Form II Transposed constant-coefficient IIR filter in $z_t = -a_t$:
+  ```math
+  v_t = y_t + z_{t, 0},
+  \qquad
+  z_{t+1, i} = -\phi_i y_t + z_{t, i+1} - (K_i - \phi_i) v_t
+  \quad (i = 0, \dots, r - 1,\; z_{t, r} \equiv 0),
+  \tag{8a}
+  ```
+  evaluated across the entire remaining tail in a single C call to `scipy.signal.lfilter` with $b = [1, -\phi_0, \dots, -\phi_{r-1}]$, $a = [1, K_0 - \phi_0, \dots, K_{r-1} - \phi_{r-1}]$, and initial state $z_i = -a_t$. Regression coefficients $\hat{\beta}$ are profiled via exact GLS on standardized innovations $v_t / \sqrt{F_t}$ (closed-form scalar dot product when $k_{\mathrm{reg}} = 1$, `np.linalg.lstsq` otherwise) and $\hat{\sigma}_{\mathrm{ML}}^2 = n^{\star -1}\sum v_t^2 / F_t$. Optimization warm-starts from C `scipy.signal.lfilter` Conditional Sum of Squares (`_css_objective`) and maximizes the exact Gaussian log-likelihood via bounded `L-BFGS-B` ($u \in [-5, 5]$, `ftol = 1e-12`, `gtol = 1e-6`, falling back to a zero start whenever the CSS-initialized run does not converge to a well-conditioned interior root):
   ```math
   \ell(\psi) = -\frac{1}{2}\left[n^{*}\bigl(\ln(2\pi) + 1 + \ln \hat{\sigma}_{\mathrm{ML}}^2\bigr) + \sum_{t} \ln F_t\right].
-  \tag{8}
+  \tag{8b}
   ```
-- **Missing observations:** Uses the diffuse-initialized augmented GHP state space (`_build_augmented_ghp_ssm`, dimension $r + d + Dm$, diffuse variance $\kappa = 10^6$) executed in pure Rust via `jaspbayes_rs.bsts_kalman_filter`.
+- **Missing observations:** Uses the augmented GHP state space (`_build_augmented_ghp_ssm`, dimension $r + d + Dm$, zero-copy fast path when $d = D = 0$, diffuse variance $\kappa = 10^6$ when $d + Dm > 0$) executed in pure Rust via `jaspbayes_rs.bsts_kalman_filter`, exploiting Kalman filter linearity ($v_{\mathrm{adj}} = v_y - \sum_j \hat{\beta}_j v_{x_j}$) to profile $\hat{\beta}$ without a redundant third filter pass.
 
 With $n_{\mathrm{coef}}$ estimated ARMA/regression parameters and $k = n_{\mathrm{coef}} + 1$ (including $\sigma^2$), `fit_sarimax` reports unbiased residual variance $\hat{\sigma}^2 = \sum e_t^2 / \max(1, n^{\star} - n_{\mathrm{coef}})$ and information criteria:
 
@@ -126,7 +134,7 @@ Standard errors are computed from the inverse central finite-difference Hessian 
 #### Automatic Order Selection (`auto_fit_sarimax`) & Dominant Frequency (`find_dominant_frequency`)
 
 - **Dominant Period (`periodSpecification = "dominant"`):** Fits a Yule–Walker AR($p$) model selected by AIC up to $\lfloor 10 \log_{10} n \rfloor$ on the linearly detrended longest complete segment, evaluates the AR spectrum on 500 frequencies in $[0, 0.5]$, and returns $\lfloor 1/f_{\mathrm{peak}} + 0.5 \rfloor$ whenever $\max S(f) > 10$ (else $m = 1$).
-- **Hyndman–Khandakar Stepwise Search (`modelSpecification = "auto"`):** Residualizes `xreg` via OLS, chooses $D \in \lbrace 0, 1 \rbrace$ when additive decomposition seasonal strength $F_S = \max(0, 1 - \mathrm{Var}(R_t)/\mathrm{Var}(S_t + R_t)) > 0.64$ (`_choose_nsdiffs`), chooses $d \in \lbrace 0, 1, 2 \rbrace$ by repeated KPSS Level tests at $p < 0.05$ (`_choose_ndiffs`), evaluates canonical starting models subject to $p + q + P + Q \le 5$ (and $p < m$, $q < m$ when seasonal orders are active), rejects candidates with near-unit-circle AR/MA/SAR/SMA characteristic roots ($\min |z| < 1.01$) or non-positive-definite numerical Hessians / non-finite SEs (matching R `forecast:::myarima` and `forecast:::checkarima`), and performs greedy first-improvement $\pm 1$ stepwise local search (capped at 94 models) minimizing `aicc`/`aic`/`bic`.
+- **Hyndman–Khandakar Stepwise Search (`modelSpecification = "auto"`):** Residualizes `xreg` via OLS, chooses $D \in \lbrace 0, 1 \rbrace$ when additive decomposition seasonal strength $F_S = \max(0, 1 - \mathrm{Var}(R_t)/\mathrm{Var}(S_t + R_t)) > 0.64$ (`_choose_nsdiffs`), chooses $d \in \lbrace 0, 1, 2 \rbrace$ by repeated KPSS Level tests at $p < 0.05$ (`_choose_ndiffs`), evaluates canonical starting models subject to $p + q + P + Q \le 5$ (and $p < m$, $q < m$ when seasonal orders are active), rejects candidates with near-unit-circle AR/MA/SAR/SMA characteristic roots ($\min |z| < 1.01$) or non-positive-definite numerical Hessians / non-finite SEs (matching R `forecast:::myarima` and `forecast:::checkarima`, evaluating the numerical Hessian lazily only when a candidate improves upon the best IC found so far), and performs greedy first-improvement $\pm 1$ stepwise local search (capped at 94 models) minimizing `aicc`/`aic`/`bic`.
 
 #### Residual Diagnostics & Multi-Step Forecasting
 
@@ -194,7 +202,7 @@ Standard errors are computed from the inverse central finite-difference Hessian 
 
 | Area | `jaspTimeSeries` R / `forecast` / `tseries` / `stats` | NEO `jasp-time-series` (`arima.py`, `stationarity.py`, `spectral.py`) |
 |---|---|---|
-| **SARIMAX Kalman engine & missing values** | `forecast::Arima` delegates to C `stats::arima` (Gardner–Harvey–Phillips Kalman filter with `optim(..., method="BFGS")` and `CSS-ML`). | Uses a pure-NumPy $O(n r^2)$ GHP filter with exact profiled Kalman GLS for complete series and pure-Rust `jaspbayes_rs.bsts_kalman_filter` for missing values and forecasting; BFGS starts from both CSS and zero to avoid local optima. |
+| **SARIMAX Kalman engine & missing values** | `forecast::Arima` delegates to C `stats::arima` (Gardner–Harvey–Phillips Kalman filter with `optim(..., method="BFGS")` and `CSS-ML`). | Uses an in-place $O(n r^2)$ GHP companion filter switching to a single C `scipy.signal.lfilter` steady-state IIR pass with exact profiled Kalman GLS for complete series and pure-Rust `jaspbayes_rs.bsts_kalman_filter` for missing values and forecasting; `L-BFGS-B` optimizes from CSS warm starts with zero-start fallback. |
 | **`auto.arima` seasonal differencing test** | `forecast::nsdiffs` uses STL seasonal strength (`F_S > 0.64`) or OCSB/Canova–Hansen tests. | Uses classical centered moving-average additive decomposition seasonal strength $F_S > 0.64$ (`_choose_nsdiffs`), avoiding external LOESS-STL dependencies while matching `D in {0, 1}` decisions on standard seasonal benchmarks. |
 | **Saved columns & forecast datasets** | `jaspTimeSeries` writes columns/CSVs via `jaspBase::.addColumn` and disk exports. | Uses NEO `report.output_column(..., row_ids=base_rids)` (exact row alignment even under sorting/filtering) and live `report.output_dataset("forecasts", ...)`. |
 | **Time series & diagnostic graphics** | Static `ggplot2` plots in R. | Theme-free interactive Vega-Lite v6 charts with `_row_id` selection tooltips, semantic currency/date axis formatting, and clipped marks. |
