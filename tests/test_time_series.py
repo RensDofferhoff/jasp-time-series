@@ -33,7 +33,14 @@ from jasp_time_series import (
     stationarity_time_series,
 )
 from jasp_time_series._common import compute_sample_acf, compute_sample_pacf
-from jasp_time_series.arima import find_dominant_frequency, fit_sarimax
+from jasp_time_series.arima import (
+    _AUTO_ARIMA_MIN_ROOT,
+    _arma_min_root,
+    _is_valid_auto_arima_fit,
+    auto_fit_sarimax,
+    find_dominant_frequency,
+    fit_sarimax,
+)
 from jasp_time_series.spectral import spec_pgram
 from jasp_time_series.stationarity import adf_test, apply_boxcox, kpss_test, pp_test
 
@@ -440,6 +447,130 @@ def test_arima_auto_selection_and_missing_values(oracle: dict[str, Any]) -> None
     )
     assert math.isfinite(res_na.table("arima_model_summary").rows[0]["ll"])
     assert len(res_na.table("arima_forecasts").rows) == 4
+
+
+def test_arima_missing_auto_diag_forecast_near_unit_root_guard() -> None:
+    """Regression test for `arima_missing_auto_diag_forecast` near-unit-root & Hessian SE guards.
+
+    Matches R `forecast::auto.arima` (`forecast:::myarima` + `forecast:::checkarima`): rejects
+    near-unit-circle `ARIMA(2,0,3)` (`AR(2) = -0.9975`, `min_root = 1.00003 < 1.01`, NaN SEs)
+    and selects `ARIMA(2,0,2)` with stable/invertible roots and finite SE/t/p/CI.
+    """
+    # Exact `y_missing_arma` series from `Tests/3way/time_series/datasets/ts_missing.arrow`
+    y_missing_arma: list[float | None] = [
+        31.5054, 30.7478, 28.7805, 26.5121, 27.6559, None, 31.5562, 32.0668, 30.4546, 30.0517,
+        28.7263, 28.5059, 29.8043, 31.331, None, None, 27.9903, 28.1264, 29.3935, 31.3029,
+        30.4671, 29.2087, 28.1115, 29.065, 30.9204, 30.0608, 28.2667, 27.7755, 28.9896, 28.5618,
+        29.0563, 29.1924, 27.9577, 26.7591, 27.0266, 28.537, 30.1621, 29.71, 29.0209, 27.6001,
+        28.3477, 30.0627, 31.4732, 31.054, 29.024, 27.4822, 27.153, 29.7814, 31.699, 31.1567,
+        29.5613, 27.7861, 27.3983, 28.7974, 30.4396, 30.8642, 30.3489, 28.9567, None, 30.4077,
+        30.8015, 29.8162, 30.0338, 27.9312, 28.5323, 28.6949, 30.6792, 30.2442, None, 28.8815,
+        27.8372, 28.7396, 31.7645, 30.5739, 29.451, 28.7776,
+    ]
+    dates = [dt.date(2024, 6, 1) + dt.timedelta(days=i) for i in range(len(y_missing_arma))]
+    y_arr = np.array([np.nan if v is None else v for v in y_missing_arma], dtype=np.float64)
+
+    # Direct guard verification: ARIMA(2,0,3) hits near-unit-circle roots & is rejected
+    fit_203 = fit_sarimax(y_arr, (2, 0, 3), include_constant=True, compute_hessian=True)
+    assert fit_203["min_root"] < _AUTO_ARIMA_MIN_ROOT
+    assert not _is_valid_auto_arima_fit(fit_203, "aicc")
+
+    # Unit checks on `_arma_min_root` and `_is_valid_auto_arima_fit`
+    empty = np.zeros(0, dtype=np.float64)
+    assert _arma_min_root(np.array([0.9929, -0.9975]), empty, empty, empty, 1) < _AUTO_ARIMA_MIN_ROOT
+    assert _arma_min_root(empty, np.array([-0.4470, 0.5587, 0.4773]), empty, empty, 1) < _AUTO_ARIMA_MIN_ROOT
+    # Seasonal AR(1) with m=12: (1/0.92)^(1/12) ~= 1.00698 < 1.01 (matches R polyroot on expanded phi)
+    assert _arma_min_root(empty, empty, np.array([0.92]), empty, 12) < _AUTO_ARIMA_MIN_ROOT
+    # Trailing near-zero coefficients (<= 1e-8) are trimmed cleanly
+    assert _arma_min_root(np.array([0.5, 1e-10]), empty, empty, empty, 1) == pytest.approx(2.0, rel=1e-9)
+    # Valid roots but NaN SE / failed Hessian must still be rejected (`checkarima` parity)
+    assert not _is_valid_auto_arima_fit(
+        {"aicc": 100.0, "min_root": 1.5, "hessian_ok": True, "coef": [0.5], "se": [math.nan]},
+        "aicc",
+    )
+    assert not _is_valid_auto_arima_fit(
+        {"aicc": 100.0, "min_root": 1.5, "hessian_ok": False, "coef": [0.5], "se": [0.1]},
+        "aicc",
+    )
+
+    # `auto_fit_sarimax` must select ARIMA(2,0,2) with well-conditioned roots & finite SEs
+    auto_fit = auto_fit_sarimax(y_arr, seasonal=False, m=1, allow_constant=True, ic="aicc")
+    assert auto_fit["order"] == (2, 0, 2)
+    assert auto_fit["include_mean"] is True
+    assert auto_fit["min_root"] >= _AUTO_ARIMA_MIN_ROOT
+    assert auto_fit["hessian_ok"] is True
+    assert all(math.isfinite(s) and s > 0.0 for s in auto_fit["se"])
+
+    # Full `ARIMATimeSeries` scenario run matching `arima_missing_auto_diag_forecast`
+    df = pl.DataFrame({"date": dates, "y_missing_arma": y_missing_arma})
+    res = jt.run(
+        arima_time_series,
+        df,
+        {
+            "dependent": "y_missing_arma",
+            "time": "date",
+            "intercept": True,
+            "seasonal": False,
+            "modelSpecification": "auto",
+            "modelSpecificationAutoIc": "aicc",
+            "timeSeriesPlot": True,
+            "timeSeriesPlotType": "line",
+            "timeSeriesPlotDistribution": "none",
+            "residualTimeSeries": True,
+            "residualTimeSeriesType": "both",
+            "residualTimeSeriesDistribution": "histogram",
+            "residualQQ": True,
+            "residualAcf": True,
+            "residualAcfNaAction": "longest",
+            "residualAcfCi": True,
+            "residualAcfCiLevel": 0.95,
+            "residualLjungBox": True,
+            "residualLjungBoxNaAction": "longest",
+            "ljungBoxSignificanceLevel": 0.05,
+            "residualMaxLag": 10,
+            "forecastLength": 5,
+            "forecastTimeSeries": True,
+            "forecastTimeSeriesType": "line",
+            "forecastTimeSeriesObserved": True,
+            "forecastTable": True,
+        },
+    )
+
+    # Model Summary exact parity vs R `forecast::auto.arima` ARIMA(2,0,2)
+    ms = res.table("arima_model_summary").rows[0]
+    np.testing.assert_allclose(ms["sigma"], 0.6355278743, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(ms["ll"], -84.2770830236, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(ms["aic"], 180.5541660473, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(ms["aicc"], 181.8666660473, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(ms["bic"], 194.1302453095, rtol=1e-4, atol=1e-3)
+
+    # Coefficients table: ARIMA(2, 0, 2) with all finite SE/t/p/CI matching R
+    coef_tbl = res.table("arima_coefficients")
+    assert any("ARIMA(2, 0, 2)" in fn.text for fn in coef_tbl.footnotes)
+    assert len(coef_tbl.rows) == 5
+    r_ref_coefs = {
+        "Intercept": (29.37458263, 0.10886312),
+        "AR(1)": (0.95960964, 0.07748835),
+        "AR(2)": (-0.88385551, 0.08166577),
+        "MA(1)": (-0.31728473, 0.21842128),
+        "MA(2)": (0.41154074, 0.17429006),
+    }
+    by_name = {row["coefficients"]: row for row in coef_tbl.rows}
+    assert set(by_name.keys()) == set(r_ref_coefs.keys())
+    for name, (est_ref, se_ref) in r_ref_coefs.items():
+        row = by_name[name]
+        for col in ("estimate", "SE", "t", "p", "lower", "upper"):
+            assert math.isfinite(row[col]), f"{name}.{col} is not finite: {row[col]}"
+        assert row["SE"] > 0.0
+        assert row["lower"] < row["estimate"] < row["upper"]
+        np.testing.assert_allclose(row["estimate"], est_ref, rtol=2e-3, atol=1e-3)
+        np.testing.assert_allclose(row["SE"], se_ref, rtol=1e-2, atol=1e-3)
+
+    # 5-step Kalman forecasts matching R `forecast::forecast`
+    fc_rows = res.table("arima_forecasts").rows
+    assert len(fc_rows) == 5
+    r_ref_fc = [28.43682357, 29.32697759, 30.15774388, 30.16818769, 29.44393231]
+    np.testing.assert_allclose([r["y"] for r in fc_rows], r_ref_fc, rtol=2e-3, atol=5e-3)
 
 
 # ── Layer 1D: SpectralTimeSeries Exact Oracle Parity (stats::spec.pgram) ─────

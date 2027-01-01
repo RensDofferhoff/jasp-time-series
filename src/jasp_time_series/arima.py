@@ -15,6 +15,7 @@ Pure-Python / NumPy / SciPy + Rust `jaspbayes_rs.bsts_kalman_filter` implementat
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any, Literal, Sequence
 
 import altair as alt
@@ -278,9 +279,15 @@ def _build_stationary_ghp(
         P0 = np.array([[1.0 / denom]], dtype=np.float64)
     else:
         try:
-            P0 = sp_linalg.solve_discrete_lyapunov(T, RQR)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", sp_linalg.LinAlgWarning)
+                P0 = sp_linalg.solve_discrete_lyapunov(T, RQR)
             P0 = 0.5 * (P0 + P0.T)
-            if not bool(np.all(np.isfinite(P0))) or float(P0[0, 0]) <= 0.0:
+            if (
+                not bool(np.all(np.isfinite(P0)))
+                or float(P0[0, 0]) <= 0.0
+                or float(np.max(np.abs(P0))) > 1e12
+            ):
                 P0 = np.eye(r, dtype=np.float64) * 10.0
         except Exception:
             P0 = np.eye(r, dtype=np.float64) * 10.0
@@ -327,7 +334,10 @@ def _ghp_companion_filter_series(
         v_t = Y[t] - A[0]
         V[t] = v_t
         if not steady:
-            f_val = max(1e-14, float(P[0, 0]))
+            p00 = float(P[0, 0])
+            if not math.isfinite(p00) or p00 <= 1e-12 or p00 > 1e12:
+                return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
+            f_val = p00
             F[t] = f_val
             # g = P[:, 0] / f_val; K = T @ g
             g = P[:, 0] / f_val
@@ -344,9 +354,13 @@ def _ghp_companion_filter_series(
             if r > 1:
                 P_next[:, :-1] += TP[:, 1:]
             P_next = 0.5 * (P_next + P_next.T)
+            if not bool(np.all(np.isfinite(P_next))) or float(np.max(np.abs(P_next))) > 1e12:
+                return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
             if t >= r + 4 and abs(f_val - 1.0) < 1e-11 and float(np.max(np.abs(P_next - P))) < 1e-11:
-                steady = True
-                f_val = max(1e-14, float(P_next[0, 0]))
+                p_next00 = float(P_next[0, 0])
+                if math.isfinite(p_next00) and p_next00 > 1e-12:
+                    steady = True
+                    f_val = p_next00
             P = P_next
         else:
             F[t] = f_val
@@ -356,6 +370,8 @@ def _ghp_companion_filter_series(
         A_next = np.outer(phi_pad, a0) + np.outer(K, v_t)
         if r > 1:
             A_next[:-1] += A[1:]
+        if not bool(np.all(np.isfinite(A_next))):
+            return ([np.full(n, np.nan, dtype=np.float64) for _ in range(n_ser)], np.full(n, np.nan, dtype=np.float64))
         A = A_next
 
     return ([V[:, j] for j in range(n_ser)], F)
@@ -433,27 +449,41 @@ def _eval_loglik_and_beta(
         if beta_fixed is not None and X_diff is not None and X_diff.shape[1] > 0:
             resid_w = w_diff - X_diff @ beta_fixed
             v_list, F = _ghp_companion_filter_series([resid_w], phi, theta)
+            if not bool(np.all(np.isfinite(F))) or float(np.min(F)) <= 0.0:
+                return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": beta_fixed.copy(), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
             v = v_list[0]
             beta_hat = beta_fixed.copy()
         elif X_diff is not None and X_diff.shape[1] > 0:
             k_reg = X_diff.shape[1]
             series_in = [w_diff] + [X_diff[:, j] for j in range(k_reg)]
             v_list, F = _ghp_companion_filter_series(series_in, phi, theta)
+            if not bool(np.all(np.isfinite(F))) or float(np.min(F)) <= 0.0:
+                return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": np.zeros(k_reg, dtype=np.float64), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
             inv_sf = 1.0 / np.sqrt(F)
             yw = v_list[0] * inv_sf
             Xw = np.column_stack([v_list[j + 1] * inv_sf for j in range(k_reg)])
+            if not bool(np.all(np.isfinite(yw))) or not bool(np.all(np.isfinite(Xw))):
+                return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": np.zeros(k_reg, dtype=np.float64), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
             beta_hat, *_ = np.linalg.lstsq(Xw, yw, rcond=None)
             v = v_list[0] - sum(float(beta_hat[j]) * v_list[j + 1] for j in range(k_reg))
         else:
             v_list, F = _ghp_companion_filter_series([w_diff], phi, theta)
+            if not bool(np.all(np.isfinite(F))) or float(np.min(F)) <= 0.0:
+                return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": np.zeros(0, dtype=np.float64), "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
             v = v_list[0]
             beta_hat = np.zeros(0, dtype=np.float64)
 
         e = v / np.sqrt(F)
+        if not bool(np.all(np.isfinite(e))):
+            return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": beta_hat, "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
         ss = float(np.dot(e, e))
+        if not math.isfinite(ss) or ss < 0.0:
+            return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": beta_hat, "innov": np.full(nstar, np.nan), "F": F, "nstar": nstar}
         sigma2_ml = max(1e-18, ss / float(nstar))
         sum_log_f = float(np.sum(np.log(F)))
         ll = -0.5 * (float(nstar) * (math.log(2.0 * math.pi) + 1.0 + math.log(sigma2_ml)) + sum_log_f)
+        if not math.isfinite(ll):
+            ll = -math.inf
         return {
             "loglik": ll,
             "sigma2_ml": sigma2_ml,
@@ -507,10 +537,16 @@ def _eval_loglik_and_beta(
         return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": beta_hat, "innov": np.full(len(y), np.nan), "F": F_all, "nstar": 0}
 
     e_use = v_all[use] / np.sqrt(F_all[use])
+    if not bool(np.all(np.isfinite(e_use))):
+        return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": beta_hat, "innov": np.full(len(y), np.nan), "F": F_all, "nstar": nstar}
     ss = float(np.dot(e_use, e_use))
+    if not math.isfinite(ss) or ss < 0.0:
+        return {"loglik": -math.inf, "sigma2_ml": math.nan, "beta": beta_hat, "innov": np.full(len(y), np.nan), "F": F_all, "nstar": nstar}
     sigma2_ml = max(1e-18, ss / float(nstar))
     sum_log_f = float(np.sum(np.log(F_all[use])))
     ll = -0.5 * (float(nstar) * (math.log(2.0 * math.pi) + 1.0 + math.log(sigma2_ml)) + sum_log_f)
+    if not math.isfinite(ll):
+        ll = -math.inf
 
     full_resid = np.full(len(y), np.nan, dtype=np.float64)
     ok_all = obs_mask & np.isfinite(F_all) & (F_all > 1e-14)
@@ -570,6 +606,92 @@ def _css_objective(
     return 0.5 * math.log(ss / float(n_eff))
 
 
+# ── ARMA Characteristic Root Guards (matching `forecast:::myarima`) ──────────
+
+_AUTO_ARIMA_MIN_ROOT = 1.0 + 1e-2  # exact `forecast:::myarima` near-unit-root threshold
+_POLY_ZERO_TOL = 1e-8  # exact `forecast:::myarima` trailing-zero cutoff
+
+
+def _poly_min_root(coeffs: np.ndarray, *, negate: bool) -> float:
+    """Return minimum root modulus of `1 - sum c_k z^k = 0` (`negate=True`) or `1 + sum c_k z^k = 0`."""
+    if len(coeffs) == 0:
+        return math.inf
+    if not bool(np.all(np.isfinite(coeffs))):
+        return 0.0
+    nz = np.flatnonzero(np.abs(coeffs) > _POLY_ZERO_TOL)
+    if len(nz) == 0:
+        return math.inf
+    trimmed = coeffs[: int(nz[-1]) + 1]
+    # Solve the reciprocal monic polynomial `w^k + a_1 w^{k-1} + ... + a_k = 0` (`w = 1/z`).
+    # Monic form avoids dividing by a tiny trailing coefficient while matching R `polyroot`.
+    poly_monic = np.empty(len(trimmed) + 1, dtype=np.float64)
+    poly_monic[0] = 1.0
+    poly_monic[1:] = -trimmed if negate else trimmed
+    try:
+        inv_roots = np.roots(poly_monic)
+    except Exception:
+        return 0.0
+    if len(inv_roots) == 0 or not bool(np.all(np.isfinite(inv_roots))):
+        return 0.0
+    max_inv = float(np.max(np.abs(inv_roots)))
+    if not math.isfinite(max_inv):
+        return 0.0
+    if max_inv <= 0.0:
+        return math.inf
+    return 1.0 / max_inv
+
+
+def _arma_min_root(
+    ar: np.ndarray,
+    ma: np.ndarray,
+    sar: np.ndarray,
+    sma: np.ndarray,
+    m: int,
+) -> float:
+    """Compute minimum AR/MA/SAR/SMA characteristic root modulus matching `forecast:::myarima`.
+
+    The roots of the expanded `(1 - ar(z))(1 - sar(z^m))` and `(1 + ma(z))(1 + sma(z^m))`
+    polynomials are the union of the nonseasonal roots and the `m`-th roots of the seasonal
+    factors, matching `min(abs(polyroot(c(1, -phi))), abs(polyroot(c(1, theta))))`.
+    """
+    minroot = 2.0
+    if len(ar) > 0:
+        minroot = min(minroot, _poly_min_root(ar, negate=True))
+    if len(sar) > 0 and m >= 1:
+        r_sar = _poly_min_root(sar, negate=True)
+        minroot = min(minroot, r_sar ** (1.0 / float(m)) if math.isfinite(r_sar) else math.inf)
+    if len(ma) > 0:
+        minroot = min(minroot, _poly_min_root(ma, negate=False))
+    if len(sma) > 0 and m >= 1:
+        r_sma = _poly_min_root(sma, negate=False)
+        minroot = min(minroot, r_sma ** (1.0 / float(m)) if math.isfinite(r_sma) else math.inf)
+    return minroot
+
+
+def _is_valid_auto_arima_fit(
+    fit: dict[str, Any],
+    ic: Literal["aicc", "aic", "bic"],
+    *,
+    min_root_threshold: float = _AUTO_ARIMA_MIN_ROOT,
+) -> bool:
+    """Acceptance guard matching `forecast:::myarima` (`minroot < 1 + 1e-2 || checkarima(fit)`)."""
+    if not math.isfinite(float(fit.get(ic, math.inf))):
+        return False
+    if float(fit.get("min_root", 0.0)) < min_root_threshold:
+        return False
+    if not bool(fit.get("hessian_ok", False)):
+        return False
+    coef = fit.get("coef", [])
+    se = fit.get("se", [])
+    if len(se) != len(coef):
+        return False
+    if not all(math.isfinite(float(c)) for c in coef):
+        return False
+    if not all(math.isfinite(float(s)) and float(s) > 0.0 for s in se):
+        return False
+    return True
+
+
 def fit_sarimax(
     y_in: np.ndarray,
     order: tuple[int, int, int],
@@ -579,6 +701,7 @@ def fit_sarimax(
     xreg_names: Sequence[str] = (),
     include_constant: bool = True,
     compute_hessian: bool = True,
+    _min_root_for_hessian: float | None = None,
 ) -> dict[str, Any]:
     """Fit exact Gaussian MLE SARIMAX(p, d, q)(P, D, Q)[m] matching `forecast::Arima`."""
     p, d, q = order
@@ -677,7 +800,8 @@ def fit_sarimax(
 
         best_u = u0.copy()
         best_val = _neg_ll_u(best_u)
-        for start in (u0, np.zeros(n_arma, dtype=np.float64)):
+        starts = [u0] if bool(np.allclose(u0, 0.0)) else [u0, np.zeros(n_arma, dtype=np.float64)]
+        for start in starts:
             try:
                 res_ml = sp_opt.minimize(
                     _neg_ll_u,
@@ -750,9 +874,17 @@ def fit_sarimax(
     denom_unbiased = max(1, nstar - n_coef)
     sigma2_unbiased = ss_resid / float(denom_unbiased)
 
+    min_root = _arma_min_root(ar, ma, sar, sma, m)
+
     # Numerical Hessian covariance matrix of `(ar, ma, sar, sma, beta)` at MLE (exact R stats::arima)
     se = np.full(n_coef, math.nan, dtype=np.float64)
-    if compute_hessian and n_coef > 0:
+    hessian_ok = n_coef == 0
+    should_compute_hessian = (
+        compute_hessian
+        and n_coef > 0
+        and (_min_root_for_hessian is None or min_root >= _min_root_for_hessian)
+    )
+    if should_compute_hessian:
         def _neg_ll_full(theta_vec: np.ndarray) -> float:
             ar_c = theta_vec[:p]
             ma_c = theta_vec[p : p + q]
@@ -774,8 +906,11 @@ def fit_sarimax(
         f0 = _neg_ll_full(coef)
         H = np.zeros((n_coef, n_coef), dtype=np.float64)
         steps = np.array([max(1e-4, 1e-4 * abs(float(c))) for c in coef], dtype=np.float64)
+        diag_ok = math.isfinite(f0)
+        off_diag_ok = True
         for i in range(n_coef):
             hi = steps[i]
+            found_i = False
             # Shrink step if near stationarity/invertibility boundary
             for _ in range(6):
                 ep = coef.copy()
@@ -787,29 +922,53 @@ def fit_sarimax(
                 if math.isfinite(fp) and math.isfinite(fm):
                     H[i, i] = (fp - 2.0 * f0 + fm) / (hi * hi)
                     steps[i] = hi
+                    found_i = True
                     break
                 hi *= 0.25
+            if not found_i:
+                diag_ok = False
         for i in range(n_coef):
             for j in range(i + 1, n_coef):
                 hi, hj = steps[i], steps[j]
-                epp = coef.copy(); epp[i] += hi; epp[j] += hj
-                epm = coef.copy(); epm[i] += hi; epm[j] -= hj
-                emp = coef.copy(); emp[i] -= hi; emp[j] += hj
-                emm = coef.copy(); emm[i] -= hi; emm[j] -= hj
-                fpp, fpm, fmp, fmm = _neg_ll_full(epp), _neg_ll_full(epm), _neg_ll_full(emp), _neg_ll_full(emm)
-                if all(math.isfinite(v) for v in (fpp, fpm, fmp, fmm)):
-                    hij = (fpp - fpm - fmp + fmm) / (4.0 * hi * hj)
-                    H[i, j] = H[j, i] = hij
+                found_ij = False
+                for _ in range(4):
+                    epp = coef.copy(); epp[i] += hi; epp[j] += hj
+                    epm = coef.copy(); epm[i] += hi; epm[j] -= hj
+                    emp = coef.copy(); emp[i] -= hi; emp[j] += hj
+                    emm = coef.copy(); emm[i] -= hi; emm[j] -= hj
+                    fpp, fpm, fmp, fmm = _neg_ll_full(epp), _neg_ll_full(epm), _neg_ll_full(emp), _neg_ll_full(emm)
+                    if all(math.isfinite(v) for v in (fpp, fpm, fmp, fmm)):
+                        hij = (fpp - fpm - fmp + fmm) / (4.0 * hi * hj)
+                        H[i, j] = H[j, i] = hij
+                        found_ij = True
+                        break
+                    hi *= 0.25
+                    hj *= 0.25
+                if not found_ij:
+                    off_diag_ok = False
         try:
             H = 0.5 * (H + H.T)
             cov = np.linalg.inv(H)
             diag_c = np.diag(cov)
-            se = np.where(diag_c > 0.0, np.sqrt(np.maximum(0.0, diag_c)), math.nan)
+            se = np.where(np.isfinite(diag_c) & (diag_c > 0.0), np.sqrt(np.maximum(0.0, diag_c)), math.nan)
+            if (
+                diag_ok
+                and off_diag_ok
+                and bool(np.all(np.isfinite(H)))
+                and bool(np.all(np.diag(H) > 0.0))
+                and bool(np.all(np.isfinite(se)))
+                and bool(np.all(se > 0.0))
+            ):
+                # Scale-invariant positive-definiteness check on unit-diagonal normalized Hessian
+                inv_sd = 1.0 / np.sqrt(np.diag(H))
+                H_norm = H * np.outer(inv_sd, inv_sd)
+                min_eig = float(np.min(np.linalg.eigvalsh(H_norm)))
+                hessian_ok = math.isfinite(min_eig) and min_eig > 1e-12
         except np.linalg.LinAlgError:
             try:
                 cov = np.linalg.pinv(H)
                 diag_c = np.diag(cov)
-                se = np.where(diag_c > 0.0, np.sqrt(np.maximum(0.0, diag_c)), math.nan)
+                se = np.where(np.isfinite(diag_c) & (diag_c > 0.0), np.sqrt(np.maximum(0.0, diag_c)), math.nan)
             except Exception:
                 pass
 
@@ -828,6 +987,8 @@ def fit_sarimax(
         "coef_names": coef_names,
         "coef": coef.tolist(),
         "se": se.tolist(),
+        "min_root": float(min_root),
+        "hessian_ok": bool(hessian_ok),
         "sigma2": float(sigma2_unbiased),
         "sigma2_ml": float(ev_final["sigma2_ml"]),
         "loglik": ll,
@@ -1091,6 +1252,11 @@ def auto_fit_sarimax(
     max_q = min(5, max(0, n_obs // 3))
     max_P = min(2, max(0, n_obs // (3 * eff_m))) if eff_m >= 2 else 0
     max_Q = min(2, max(0, n_obs // (3 * eff_m))) if eff_m >= 2 else 0
+    if eff_m >= 2:
+        if max_P > 0:
+            max_p = min(max_p, eff_m - 1)
+        if max_Q > 0:
+            max_q = min(max_q, eff_m - 1)
     can_const = bool(allow_constant and (d + D) <= 1)
 
     visited: dict[tuple[int, int, int, int, bool], dict[str, Any] | None] = {}
@@ -1115,10 +1281,10 @@ def auto_fit_sarimax(
                 xreg=xreg,
                 xreg_names=xreg_names,
                 include_constant=c_eff,
-                compute_hessian=False,
+                compute_hessian=True,
+                _min_root_for_hessian=_AUTO_ARIMA_MIN_ROOT,
             )
-            ic_val = float(fit[ic])
-            if not math.isfinite(ic_val):
+            if not _is_valid_auto_arima_fit(fit, ic):
                 fit = None
         except Exception:
             fit = None
@@ -1157,57 +1323,55 @@ def auto_fit_sarimax(
     if best_fit is None or best_key is None:
         raise ValueError("The ARIMA model could not be fit.")
 
-    # Stepwise local search
-    while True:
+    # Stepwise local search (exact `forecast::auto.arima` neighbor order & first-improvement jump)
+    max_models = 94
+    while len(visited) < max_models:
         p0, q0, P0, Q0, c0 = best_key
-        neighbors = [
-            (p0 - 1, q0, P0, Q0, c0),
-            (p0 + 1, q0, P0, Q0, c0),
-            (p0, q0 - 1, P0, Q0, c0),
-            (p0, q0 + 1, P0, Q0, c0),
-            (p0 - 1, q0 - 1, P0, Q0, c0),
-            (p0 + 1, q0 + 1, P0, Q0, c0),
-            (p0 - 1, q0 + 1, P0, Q0, c0),
-            (p0 + 1, q0 - 1, P0, Q0, c0),
-        ]
+        neighbors: list[tuple[int, int, int, int, bool]] = []
         if eff_m >= 2:
             neighbors.extend(
                 [
                     (p0, q0, P0 - 1, Q0, c0),
-                    (p0, q0, P0 + 1, Q0, c0),
                     (p0, q0, P0, Q0 - 1, c0),
+                    (p0, q0, P0 + 1, Q0, c0),
                     (p0, q0, P0, Q0 + 1, c0),
                     (p0, q0, P0 - 1, Q0 - 1, c0),
-                    (p0, q0, P0 + 1, Q0 + 1, c0),
                     (p0, q0, P0 - 1, Q0 + 1, c0),
                     (p0, q0, P0 + 1, Q0 - 1, c0),
+                    (p0, q0, P0 + 1, Q0 + 1, c0),
                 ]
             )
+        neighbors.extend(
+            [
+                (p0 - 1, q0, P0, Q0, c0),
+                (p0, q0 - 1, P0, Q0, c0),
+                (p0 + 1, q0, P0, Q0, c0),
+                (p0, q0 + 1, P0, Q0, c0),
+                (p0 - 1, q0 - 1, P0, Q0, c0),
+                (p0 - 1, q0 + 1, P0, Q0, c0),
+                (p0 + 1, q0 - 1, P0, Q0, c0),
+                (p0 + 1, q0 + 1, P0, Q0, c0),
+            ]
+        )
         if can_const:
             neighbors.append((p0, q0, P0, Q0, not c0))
 
         improved = False
         for nb in neighbors:
+            if len(visited) >= max_models:
+                break
             cand = _try_model(*nb)
             if cand is not None and float(cand[ic]) < best_ic - 1e-8:
                 best_ic = float(cand[ic])
                 best_fit = cand
                 best_key = (nb[0], nb[1], nb[2], nb[3], bool(nb[4] and can_const))
                 improved = True
+                break
         if not improved:
             break
 
-    # Final refit of winner WITH exact numerical Hessian SEs
-    p_w, q_w, P_w, Q_w, c_w = best_key
-    return fit_sarimax(
-        y,
-        (p_w, d, q_w),
-        (P_w, D, Q_w, eff_m),
-        xreg=xreg,
-        xreg_names=xreg_names,
-        include_constant=c_w,
-        compute_hessian=True,
-    )
+    # Winning candidate already has validated roots and exact numerical Hessian SEs
+    return best_fit
 
 
 # ── Cached @jasp.step Workers & Diagnostic / Forecast Plots ──────────────────
