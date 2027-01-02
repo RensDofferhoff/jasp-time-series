@@ -1792,12 +1792,12 @@ def compute_ljung_box_step(
 
     rule = (
         alt.Chart(sig_df)
-        .mark_rule(strokeDash=[5, 3], opacity=0.6, clip=True)
+        .mark_rule(strokeDash=[5, 4], strokeWidth=1.4, opacity=0.65, clip=True)
         .encode(y=alt.Y("y_sig:Q", title="p-value", scale=y_scale))
     )
     pts = (
         alt.Chart(df)
-        .mark_circle(size=48, clip=True)
+        .mark_circle(size=56, opacity=0.9, clip=True)
         .encode(
             x=alt.X("lag:Q", title="Lag", scale=x_scale, axis=alt.Axis(values=x_ticks, format="d")),
             y=alt.Y("p:Q", title="p-value", scale=y_scale),

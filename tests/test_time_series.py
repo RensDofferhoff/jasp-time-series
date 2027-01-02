@@ -1135,3 +1135,79 @@ def test_edge_cases_guardrails_and_ljung_box_parity(oracle: dict[str, Any]) -> N
     )
     assert "bsts_cov_err" in r_cov_na.node_ids
 
+
+def test_bsts_ci_ribbons_and_residual_sign_parity(oracle: dict[str, Any]) -> None:
+    """Verify BSTS ribbon plots in `jasp-time-series` omit `order` on `mark_area` (rendering
+    visible CI ribbons) and match CRAN `bsts::residuals.bsts` (`agg_state - y`) sign."""
+    y_seas = oracle["series"]["y_seas"]
+    n = len(y_seas)
+    dates = [dt.date(2024, 1, 1) + dt.timedelta(days=i) for i in range(n)]
+
+    res = jt.run(
+        bayesian_state_space,
+        {"date": dates, "y": y_seas},
+        {
+            "dependent": "y",
+            "time": "date",
+            "localLevelComponent": False,
+            "localLinearTrendComponent": True,
+            "seasonalities": [
+                {
+                    "name": "Quarterly",
+                    "number": 4,
+                    "duration": 1,
+                    "inverseGammaPriorSd": 0.05,
+                    "inverseGammaPriorN": 0.5,
+                    "normalPriorMean": 0.0,
+                    "normalPriorSd": 1.0,
+                }
+            ],
+            "aggregatedStateAndErrorPlotsCiLevel": 0.90,
+            "aggregatedStatesPlot": True,
+            "aggregatedStatesPlotObservationsShown": True,
+            "componentStatesPlot": True,
+            "controlChartPlot": True,
+            "controlChartPeriodEnd": 30,
+            "residualPlot": True,
+            "forecastErrorPlot": True,
+            "mcmcDraws": 150,
+            "burninMethod": "auto",
+            "burninAutomaticProportion": 0.1,
+            "seed": 42,
+        },
+    )
+    jt.assert_valid_document(res.document)
+
+    for pid, expected_marks in (
+        ("bsts_aggregated_state_plot", ["area", "line", "circle"]),
+        ("bsts_control_threshold_plot", ["area", "rule", "line"]),
+        ("bsts_residual_plot", ["area", "line"]),
+        ("bsts_forecast_error_plot", ["area", "line"]),
+    ):
+        spec = res.plot(pid).spec
+        layers = spec["layer"]
+        assert [l["mark"]["type"] for l in layers] == expected_marks
+        area = layers[0]
+        assert area["mark"]["clip"] is True
+        assert area["mark"]["opacity"] > 0.0
+        assert "order" not in area["encoding"], f"{pid} area layer must omit `order`"
+        assert area["encoding"]["y"]["field"] == "lo"
+        assert area["encoding"]["y2"]["field"] == "hi"
+        data_ref = area.get("data") or spec["data"]
+        rows = spec["datasets"][data_ref["name"]]
+        assert any(r["hi"] > r["lo"] for r in rows if r["lo"] is not None and r["hi"] is not None)
+
+    # Residual sign matches CRAN `bsts::residuals.bsts` (`agg_state - y`)
+    agg_spec = res.plot("bsts_aggregated_state_plot").spec
+    agg_means = np.array(
+        [r["mean"] for r in agg_spec["datasets"][agg_spec["layer"][1]["data"]["name"]]],
+        dtype=np.float64,
+    )
+    res_spec = res.plot("bsts_residual_plot").spec
+    res_means = np.array(
+        [r["mean"] for r in res_spec["datasets"][res_spec["data"]["name"]]],
+        dtype=np.float64,
+    )
+    np.testing.assert_allclose(res_means, agg_means - np.asarray(y_seas, dtype=np.float64), rtol=1e-10, atol=1e-10)
+
+
